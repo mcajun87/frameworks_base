@@ -1205,7 +1205,15 @@ constructor(
                         .padding(horizontal = qsHorizontalMargin())
                 ) {
                     Column {
-                        if (topEditButton) StyledPanelEditButton(atTop = true)
+                        if (topEditButton) {
+                            // The carrier and the battery estimate, as AOSP's dual shade opens
+                            // its quick settings side with, above the toolbar.
+                            QuickSettingsOverlayHeader(
+                                viewModel = viewModel.containerViewModel.shadeHeaderViewModel
+                            )
+                            Spacer(Modifier.height(QuickSettingsShade.Dimensions.ShortPadding))
+                            StyledPanelEditButton(atTop = true)
+                        }
                         if (headerStyle != null) PanelStyleHeader(headerStyle, title = true)
                     }
                 }
