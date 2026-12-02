@@ -1,0 +1,114 @@
+# 放在 cnb 分支的 .github/workflows/sync.yml
+# 方案二：不改仓库结构，cnb 保留这个 workflow 文件，靠 merge 把上游合进来。
+#
+# 工作方式：
+#   1. job 起来后先不克隆，只用 git ls-remote（1 秒）对比上游和本仓库的 cnb tip。
+#   2. 没有更新就一直每 5 分钟看一次，不花时间、不花流量。
+#   3. 检测到上游有新提交才做昂贵动作（首次克隆约 15 分钟），然后合并、推送。
+#   4. 推送完继续回到第 2 步，把这一小时内后续的提交也一并追上，所以同一 job 内
+#      第二次之后的同步只要 1~2 分钟（增量 fetch）。
+#   5. 到 55 分钟主动退出，交给下一小时的 run 接力；concurrency 保证不会两个同时跑。
+#
+# 代价：每同步一次会产生一个 merge commit，cnb 永远比上游多 1 个提交，这是方案二
+# 的固有特征，不影响 repo sync 拉代码。
+
+name: Sync cnb from upstream
+
+on:
+  schedule:
+    # 每小时的第 5 分钟起一个 job，job 内部再每 5 分钟轮询一次
+    - cron: '5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-cnb-frameworks-base
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: poll upstream then merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: ${{ github.repository_owner == 'mcajun87' }}
+
+    env:
+      UPSTREAM: https://github.com/Evolution-X/frameworks_base.git
+      POD: ${{ github.repository }}.git
+      WORK: ${{ runner.temp }}/fb
+
+    steps:
+      - name: 轮询上游并在有更新时同步
+        run: |
+          set -uo pipefail
+
+          FORK="https://github.com/${POD}"
+          DEADLINE=$(( $(date +%s) + 3300 ))   # 55 分钟，留出退出余量
+
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          ensure_repo() {
+            if [ ! -d "${WORK}/.git" ]; then
+              echo "首次需要克隆，预计 15 分钟左右，请耐心等"
+              git clone --quiet "${FORK}" "${WORK}" || return 1
+              git -C "${WORK}" remote add upstream "${UPSTREAM}" || return 1
+              echo "克隆完成"
+            fi
+          }
+
+          do_sync() {
+            ensure_repo || { echo "::error::克隆失败"; return 1; }
+
+            echo "拉取上游 cnb"
+            git -C "${WORK}" fetch --quiet upstream cnb || { echo "::error::fetch 上游失败"; return 1; }
+
+            echo "合并 upstream/cnb"
+            if ! git -C "${WORK}" merge --no-edit upstream/cnb; then
+              echo "::error::合并冲突，未推送。冲突文件："
+              git -C "${WORK}" status --short | grep -E '^(UU|AA|DU|UD|AU|UA)' || true
+              git -C "${WORK}" merge --abort || true
+              return 1
+            fi
+
+            echo "推送 cnb"
+            if ! git -C "${WORK}" push origin cnb; then
+              echo "::error::推送失败，远端可能被其他途径改过（例如网页上直接编辑了 cnb）"
+              return 1
+            fi
+
+            echo "已推送 -> $(git -C "${WORK}" rev-parse --short HEAD)"
+            return 0
+          }
+
+          while [ "$(date +%s)" -lt "${DEADLINE}" ]; do
+            UP_SHA=$(git ls-remote "${UPSTREAM}" refs/heads/cnb 2>/dev/null | cut -f1)
+            MY_SHA=$(git ls-remote "${FORK}" refs/heads/cnb 2>/dev/null | cut -f1)
+            echo "upstream=${UP_SHA:-NULL} fork=${MY_SHA:-NULL}"
+
+            if [ -z "${UP_SHA}" ]; then
+              echo "::error::读不到上游 cnb，分支可能改名或仓库不可访问"
+              exit 1
+            fi
+            if [ -z "${MY_SHA}" ]; then
+              echo "::error::读不到本仓库 cnb"
+              exit 1
+            fi
+
+            if [ "${UP_SHA}" != "${MY_SHA}" ]; then
+              echo "检测到更新，开始同步"
+              if ! do_sync; then
+                exit 1
+              fi
+              continue   # 立刻再比一次，处理同步期间又进来的新提交
+            else
+              echo "无更新"
+            fi
+
+            sleep 300
+          done
+
+          echo "本轮 55 分钟到期，正常退出，交给下一次 run"
+#（注：内容由AI生成）
