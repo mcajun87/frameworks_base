@@ -44,6 +44,7 @@ import androidx.annotation.NonNull;
 import com.android.internal.graphics.ColorUtils;
 import com.android.systemui.common.shared.colors.SurfaceEffectColors;
 import com.android.systemui.qs.shared.style.LiquidGlass;
+import com.android.systemui.qs.shared.style.LiquidGlassShade;
 import com.android.systemui.res.R;
 import com.android.systemui.scene.shared.flag.SceneContainerFlag;
 import com.android.systemui.shade.ui.ShadeColors;
@@ -306,7 +307,8 @@ public class FooterView extends StackScrollerDecorView {
      */
     public void updateColors() {
         Resources.Theme theme = mContext.getTheme();
-        final @ColorInt int onSurface = mContext.getColor(
+        // Over Liquid Glass the footer buttons are dark glass with white content in both themes.
+        final @ColorInt int onSurface = LiquidGlass.whiteShadeContext(mContext).getColor(
                 com.android.internal.R.color.materialColorOnSurface);
         // Same resource, separate drawables to prevent touch effects from showing on the wrong
         // button.
@@ -344,11 +346,8 @@ public class FooterView extends StackScrollerDecorView {
         } else {
             scHigh = 0;
         }
-        if (LiquidGlass.isEnabled(mContext)) {
-            // The buttons take the same faint frost as the cards. In the light ColorOS shade the
-            // cards sit on a light frost under dark text, and the dark glass would hide the labels.
-            final int surface = isLightTheme() ? COS_LIGHT_FOOTER_FROST
-                    : LiquidGlass.viewSurface();
+        if (LiquidGlassShade.ownsShade(mContext)) {
+            final int surface = LiquidGlass.viewSurface();
             final ColorFilter glass = new PorterDuffColorFilter(surface | 0xFF000000, SRC_ATOP);
             final int glassAlpha = Color.alpha(surface);
             for (Drawable bg : new Drawable[] {clearAllBg, settingsBg, historyBg}) {
@@ -378,14 +377,6 @@ public class FooterView extends StackScrollerDecorView {
                             + " background=" + DrawableDumpKt.dumpToString(settingsBg));
         }
     }
-
-    private boolean isLightTheme() {
-        return (getResources().getConfiguration().uiMode
-                        & Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_YES;
-    }
-
-    /** Matches the light ColorOS notification card frost in NotificationBackgroundView. */
-    private static final int COS_LIGHT_FOOTER_FROST = 0xA6F2F2F2;
 
     public void setIsBlurSupported(boolean isBlurSupported) {
         if (notificationShadeBlur()) {

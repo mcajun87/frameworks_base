@@ -44,6 +44,9 @@ import kotlin.math.roundToInt
 object ShadeColors {
 
     private val LIQUID_GLASS_DUAL_TONE get() = LiquidGlassTune.f("dual_tone", 0.12f)
+    private val LIQUID_GLASS_DIM get() = LiquidGlassTune.color("dim", 0x52000000)
+    private val LIQUID_GLASS_SCRIM get() = LiquidGlassTune.color("scrim", 0x8C000000.toInt())
+    private val LIQUID_GLASS_PANEL get() = LiquidGlassTune.color("panel", 0x14000000)
 
     enum class Style { AOSP, GLASS, TINTED }
 
@@ -88,10 +91,29 @@ object ShadeColors {
             else Spec(93f, 22f, 0.62f, 0.88f, 92f, 14f, -6f, 0.50f, true, true)
     }
 
+    /**
+     * Whether a glass look owns the shade: Liquid Glass, or the ColorOS shade. The glass draws
+     * its own surfaces, so the shade color style steps aside on the blur path, with no
+     * notification layer of its own. Without blur the opaque panel of the shade color style stays.
+     */
+    private fun glassShade(context: Context, blurSupported: Boolean): Boolean =
+        blurSupported && (LiquidGlass.isEnabled(context) || isColorOSPanel(context))
+
+    /**
+     * Whether the ColorOS shade owns the shade. Its glass is drawn behind the whole shade by the
+     * scrim behind, so nothing is laid over it, not even the Liquid Glass dim.
+     */
+    private fun colorOsGlass(context: Context, blurSupported: Boolean): Boolean =
+        blurSupported && isColorOSPanel(context)
+
     @JvmStatic
     fun shadePanel(context: Context, blurSupported: Boolean, withScrim: Boolean): Int {
         // The flat Nothing OS 5.0 style has an opaque panel, no blur or wallpaper showing
         if (isNothingFlatPanel(context)) return context.getColor(R.color.nothing_os_panel)
+        if (colorOsGlass(context, blurSupported)) return Color.TRANSPARENT
+        if (glassShade(context, blurSupported)) {
+            return if (withScrim) LIQUID_GLASS_DIM else LIQUID_GLASS_PANEL
+        }
         val s = spec(style(context), isNight(context))
             ?: return aospShadePanel(context, blurSupported, withScrim)
 
@@ -108,6 +130,8 @@ object ShadeColors {
     @JvmStatic
     fun notificationScrim(context: Context, blurSupported: Boolean): Int {
         if (isNothingFlatPanel(context)) return context.getColor(R.color.nothing_os_surface)
+        // One clear layer over the glass, so the shade has no seam where a card color starts.
+        if (glassShade(context, blurSupported)) return Color.TRANSPARENT
         val s = spec(style(context), isNight(context))
             ?: return if (blurSupported) notificationScrimStandard(context)
             else notificationScrimFallback(context)
@@ -124,7 +148,9 @@ object ShadeColors {
 
     @JvmStatic
     fun shadePanelScrimBehind(context: Context): Int =
-        context.resources.getColor(com.android.internal.R.color.shade_panel_scrim, context.theme)
+        if (colorOsGlass(context, blurSupported = true)) Color.TRANSPARENT
+        else if (glassShade(context, blurSupported = true)) LIQUID_GLASS_SCRIM
+        else context.resources.getColor(com.android.internal.R.color.shade_panel_scrim, context.theme)
 
     @JvmStatic
     fun classicShadeNotificationScrimBg(
@@ -132,6 +158,16 @@ object ShadeColors {
         blurSupported: Boolean,
         composited: Boolean,
     ): Int {
+        if (composited && glassShade(context, blurSupported) && !isNothingFlatPanel(context)) {
+            // The notifications sit straight on the glass dim, without a card color.
+            val panel = shadePanel(context, blurSupported, true)
+            if (colorOsGlass(context, blurSupported) || !glassDualTone(context)) return panel
+            // Dual tone on glass: a faint tint behind notifications instead of a card color.
+            val alpha = (LIQUID_GLASS_DUAL_TONE.coerceIn(0f, 1f) * 255).roundToInt()
+            val tone =
+                ColorUtils.setAlphaComponent(context.getColor(R.color.notification_scrim_base), alpha)
+            return ColorUtils.compositeColors(tone, panel)
+        }
         val s = spec(style(context), isNight(context))
         val card = if (s == null && !isNothingFlatPanel(context)) {
             context.resources.getColor(
@@ -141,13 +177,6 @@ object ShadeColors {
         }
         if (!composited) return card
         val panel = shadePanel(context, blurSupported, true)
-        if (blurSupported && glassDualTone(context)) {
-            // Dual tone on glass: a faint tint behind notifications instead of a card color.
-            val alpha = (LIQUID_GLASS_DUAL_TONE.coerceIn(0f, 1f) * 255).roundToInt()
-            val tone =
-                ColorUtils.setAlphaComponent(context.getColor(R.color.notification_scrim_base), alpha)
-            return ColorUtils.compositeColors(tone, panel)
-        }
         return ColorUtils.compositeColors(card, panel)
     }
 
@@ -157,6 +186,8 @@ object ShadeColors {
 
     @JvmStatic
     fun glassEdge(context: Context): Int {
+        // The glass draws its own rim.
+        if (glassShade(context, blurSupported = true)) return 0
         val night = isNight(context)
         return when (style(context)) {
             Style.AOSP -> 0
@@ -220,10 +251,10 @@ object ShadeColors {
     @Volatile private var observingStyle = false
 
     private fun style(context: Context): Style {
-        // The ColorOS QS panel draws its own glass, which only suits the clear shade, so it takes
-        // that style whatever the setting is. This is read here and not cached, so the style
-        // follows the panel style at once and the setting keeps the choice of the user.
-        if (isColorOSPanel(context)) return Style.GLASS
+        // The ColorOS shade has the plain AOSP panel where it cannot blur, whatever the setting
+        // is. This is read here and not cached, so the style follows the panel style at once and
+        // the setting keeps the choice of the user.
+        if (isColorOSPanel(context)) return Style.AOSP
         cachedStyle?.let { return it }
         ensureObservingStyle(context)
         val generation = styleGeneration
