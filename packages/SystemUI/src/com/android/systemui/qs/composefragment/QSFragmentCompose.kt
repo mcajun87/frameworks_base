@@ -71,7 +71,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.approachLayout
 import androidx.compose.ui.layout.layout
@@ -80,11 +83,13 @@ import androidx.compose.ui.layout.onLayoutRectChanged
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -152,6 +157,7 @@ import com.android.systemui.media.remedia.ui.viewmodel.MediaViewModel
 import com.android.systemui.plugins.ActivityStarter
 import com.android.systemui.plugins.qs.QS
 import com.android.systemui.plugins.qs.QSContainerController
+import com.android.systemui.qs.LunarisQsMotion
 import com.android.systemui.qs.composefragment.SceneKeys.QuickQuickSettings
 import com.android.systemui.qs.composefragment.SceneKeys.QuickSettings
 import com.android.systemui.qs.composefragment.SceneKeys.debugName
@@ -199,6 +205,7 @@ import com.android.systemui.qs.ui.composable.QuickSettingsTheme
 import com.android.systemui.res.R
 import com.android.systemui.shade.ShadeDisplayAware
 import com.android.systemui.shade.domain.interactor.ShadeAnimationInteractor
+import com.android.systemui.shade.ui.composable.QuickSettingsOverlayHeader
 import com.android.systemui.statusbar.policy.ConfigurationController
 import com.android.systemui.statusbar.policy.ConfigurationController.ConfigurationListener
 import com.android.systemui.util.LifecycleFragment
@@ -252,6 +259,8 @@ constructor(
     private val qqsPositionOnRoot = Rect()
     private val qsContentPositionOnRoot = Rect()
     private var dualShadeLayout by mutableStateOf(false)
+    private var switchArcProgress by mutableFloatStateOf(-1f)
+    private var switchArcFromQs by mutableStateOf(false)
     private val composeViewPositionOnScreen = Rect()
     private val scrollState = ScrollState(0)
     private val locationTemp = IntArray(2)
@@ -447,6 +456,7 @@ constructor(
                             // ComposeView is made alpha 0, but touches are still being captured
                             // by the composables.
                             .thenIf(viewModel.showingMirror) { Modifier.gesturesDisabled() }
+                            .switchArc()
                 ) {
                     CollapsableQuickSettingsSTL()
                 }
@@ -783,6 +793,41 @@ constructor(
         dualShadeLayout = dualShade
     }
 
+    override fun setDualShadeSwitchArc(progress: Float, fromQs: Boolean) {
+        switchArcProgress = progress
+        switchArcFromQs = fromQs
+    }
+
+    /**
+     * Bows the panel with a running dual shade switch, as the notification rows bow with it
+     * (Lunaris' preparePanelSwipeCanvas): the content is drawn in thin bands across the panel,
+     * each shifted sideways by its depth on screen, so the lower part trails the switch more.
+     */
+    @Composable
+    private fun Modifier.switchArc(): Modifier {
+        val rootView = LocalView.current.rootView
+        var topInWindow by remember { mutableFloatStateOf(0f) }
+        return onGloballyPositioned { topInWindow = it.positionInWindow().y }
+            .drawWithContent {
+                val progress = switchArcProgress
+                if (progress < 0f || size.height <= 0f) {
+                    drawContent()
+                    return@drawWithContent
+                }
+                val rootHeight = rootView.height.coerceAtLeast(1).toFloat()
+                val band = size.height / SwitchArcBands
+                for (i in 0 until SwitchArcBands) {
+                    val top = band * i
+                    val depth = (topInWindow + top + band / 2f) / rootHeight
+                    val shift =
+                        LunarisQsMotion.panelRowOffset(progress, switchArcFromQs, depth, size.width)
+                    clipRect(-size.width, top, size.width * 2f, top + band) {
+                        translate(left = shift) { this@drawWithContent.drawContent() }
+                    }
+                }
+            }
+    }
+
     override fun isPointInContent(x: Float, y: Float): Boolean {
         return qsContentPositionOnRoot.contains(x.toInt(), y.toInt())
     }
@@ -964,7 +1009,11 @@ constructor(
                         // collapses, so the collapsed shade is the top of the panel.
                         val headerStyle = styledHeaderStyle()
                         if (headerStyle != null) {
-                            PanelStyleHeader(headerStyle, title = false)
+                            // As with ColorOS, the notifications side of the dual shade has no
+                            // quick settings, only the slim header above it.
+                            if (!dualShadeLayout) {
+                                PanelStyleHeader(headerStyle, title = false)
+                            }
                         } else if (LocalColorOSQsStyle.current) {
                             // The top of the ColorOS panel. The notifications side of the dual
                             // shade has no quick settings at all, as on ColorOS, where the
@@ -991,16 +1040,18 @@ constructor(
     /**
      * The edit button of the MyUI, Harmony and One UI panels. They draw their own tiles, so the
      * button the stock grid shows by its page indicator is missing; PenguinOS puts it at the end
-     * under these panels.
+     * under these panels, or [atTop] over them in the dual shade.
      */
     @Composable
-    private fun StyledPanelEditButton() {
+    private fun StyledPanelEditButton(atTop: Boolean = false) {
         val editButton =
             rememberViewModel("StyledPanelEditButton") {
                 viewModel.editModeButtonViewModelFactory.create()
             }
         Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            modifier =
+                Modifier.fillMaxWidth()
+                    .padding(top = if (atTop) 0.dp else 8.dp, bottom = if (atTop) 8.dp else 0.dp),
             horizontalArrangement = Arrangement.End,
         ) {
             EditModeButton(
@@ -1179,19 +1230,36 @@ constructor(
                 )
         ) {
             val headerStyle = styledHeaderStyle()
-            if (viewModel.isQsEnabled && headerStyle != null) {
+            // In the dual shade the edit button of the styled panels stays at the top, above the
+            // scroller, as the toolbar of AOSP's dual shade does, instead of at the end.
+            val topEditButton =
+                dualShadeLayout &&
+                    (headerStyle != null || LocalQsPanelStyle.current == QsPanelStyle.ONEUI)
+            if (viewModel.isQsEnabled && (headerStyle != null || topEditButton)) {
                 // Under the expanded shade header, where the scroller would start the panel.
                 Box(
                     Modifier.padding(
                             top = {
                                 qqsPadding +
-                                    (if (colorOSHeader) 0 else qsExtraPadding.roundToPx()) +
+                                    (if (colorOSHeader || dualShadeLayout) 0
+                                    else qsExtraPadding.roundToPx()) +
                                     if (dualShadeLayout) dualShadeTopMargin.roundToPx() else 0
                             }
                         )
                         .padding(horizontal = qsHorizontalMargin())
                 ) {
-                    PanelStyleHeader(headerStyle, title = true)
+                    Column {
+                        if (topEditButton) {
+                            // The carrier and the battery estimate, as AOSP's dual shade opens
+                            // its quick settings side with, above the toolbar.
+                            QuickSettingsOverlayHeader(
+                                viewModel = viewModel.containerViewModel.shadeHeaderViewModel
+                            )
+                            Spacer(Modifier.height(QuickSettingsShade.Dimensions.ShortPadding))
+                            StyledPanelEditButton(atTop = true)
+                        }
+                        if (headerStyle != null) PanelStyleHeader(headerStyle, title = true)
+                    }
                 }
             }
             if (viewModel.isQsEnabled) {
@@ -1249,11 +1317,11 @@ constructor(
                             modifier =
                                 Modifier.height {
                                     // The header of these panels is drawn above the scroller.
-                                    if (headerStyle != null) {
+                                    if (headerStyle != null || topEditButton) {
                                         0
                                     } else {
                                         qqsPadding +
-                                            (if (colorOSHeader) 0
+                                            (if (colorOSHeader || dualShadeLayout) 0
                                             else qsExtraPadding.roundToPx()) +
                                             if (dualShadeLayout) {
                                                 dualShadeTopMargin.roundToPx()
@@ -1263,6 +1331,16 @@ constructor(
                                     }
                                 }
                         )
+                        // As in AOSP's dual shade, the quick settings side of the panels
+                        // without a header of their own opens with the carrier and the battery
+                        // estimate under the slim header.
+                        if (dualShadeLayout && LocalQsPanelStyle.current in AospHeaderStyles) {
+                            QuickSettingsOverlayHeader(
+                                viewModel = containerViewModel.shadeHeaderViewModel,
+                                modifier = Modifier.padding(horizontal = qsHorizontalMargin()),
+                            )
+                            Spacer(Modifier.height(QuickSettingsShade.Dimensions.ShortPadding))
+                        }
                         val BrightnessSlider: @Composable () -> Unit = {
                             Element(Elements.BrightnessSlider, modifier = modifier) {
                                 BrightnessSlider(viewModel, layoutState)
@@ -1455,7 +1533,7 @@ constructor(
                                         showMedia = viewModel.qsMediaVisible,
                                         interactive = viewModel.isQsVisibleAndAnyShadeExpanded,
                                     )
-                                    StyledPanelEditButton()
+                                    if (!topEditButton) StyledPanelEditButton()
                                 }
                             } else if (LocalQsPanelStyle.current == QsPanelStyle.HARMONY) {
                                 Column {
@@ -1481,7 +1559,7 @@ constructor(
                                         showMedia = viewModel.qsMediaVisible,
                                         interactive = viewModel.isQsVisibleAndAnyShadeExpanded,
                                     )
-                                    StyledPanelEditButton()
+                                    if (!topEditButton) StyledPanelEditButton()
                                 }
                             } else if (LocalQsPanelStyle.current == QsPanelStyle.ONEUI) {
                                 val largeTiles by
@@ -1510,7 +1588,7 @@ constructor(
                                         showMedia = viewModel.qsMediaVisible,
                                         interactive = viewModel.isQsVisibleAndAnyShadeExpanded,
                                     )
-                                    StyledPanelEditButton()
+                                    if (!topEditButton) StyledPanelEditButton()
                                 }
                             } else {
                                 // The Nothing style draws the sliders inside its tile grid when
@@ -1861,6 +1939,9 @@ private class ExpansionTransition(currentProgress: Float) :
 }
 
 private const val EDIT_MODE_TIME_MILLIS = 500
+
+/** How many bands the panel is drawn in while it bows with a dual shade switch. */
+private const val SwitchArcBands = 48
 
 /**
  * Performs different touch handling based on the state of the ComposeView:
@@ -2220,6 +2301,10 @@ private object ResIdTags {
     const val qsScroll = "expanded_qs_scroll_view"
     const val qsFooterActions = "qs_footer_actions"
 }
+
+/** The panel styles that keep AOSP's shade headers, having none of their own. */
+private val AospHeaderStyles =
+    setOf(QsPanelStyle.DEFAULT, QsPanelStyle.CLASSIC, QsPanelStyle.NOTHING, QsPanelStyle.REMIX)
 
 @Composable private fun qsHorizontalMargin() = dimensionResource(id = R.dimen.qs_horizontal_margin)
 

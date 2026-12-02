@@ -188,6 +188,10 @@ constructor(
     private val colorOSNotificationSettings: View =
         header.requireViewById(R.id.coloros_notification_settings)
 
+    /** AOSP's dual shade header chips, behind the slim header row. */
+    private val dualShadeChips =
+        DualShadeHeaderChips(header, listOf(clock, date), systemIconsHoverContainer, date)
+
     private var roundedCorners = 0
     private var cutout: DisplayCutout? = null
     private var lastInsets: WindowInsets? = null
@@ -408,6 +412,7 @@ constructor(
         // not clip it.
         header.clipChildren = false
         header.clipToPadding = false
+        header.background = dualShadeChips
         variableDateViewControllerFactory.create(date as VariableDateView).init()
 
         val fgColor = getFgColor()
@@ -428,7 +433,7 @@ constructor(
             addView(batteryComposeView, -1)
         }
 
-        batteryComposeView.setOnClickListener { launchBatteryActivity() }
+        batteryComposeView.setOnClickListener { if (!switchWithChip(true)) launchBatteryActivity() }
 
         carrierIconSlots =
             listOf(
@@ -517,7 +522,7 @@ constructor(
         header.setOnApplyWindowInsetsListener(insetListener)
 
         clock.addOnLayoutChangeListener(clockPivotListener)
-        clock.setOnClickListener { launchClockActivity() }
+        clock.setOnClickListener { if (!switchWithChip(false)) launchClockActivity() }
         colorOSNotificationSettings.setOnClickListener { launchNotificationSettings() }
 
         dumpManager.registerDumpable(this)
@@ -715,6 +720,47 @@ constructor(
         view.setPadding(view.paddingLeft, sbInsets.top, view.paddingRight, view.paddingBottom)
         view.updateAllConstraints(changes)
         updateBatteryMode()
+    }
+
+    /**
+     * Shows AOSP's dual shade chips behind the slim header while the dual shade keeps it, at
+     * [progress] of the switch from the notifications (0) to quick settings (1).
+     */
+    fun setDualShadeChips(shown: Boolean, progress: Float) {
+        val wasShown = dualShadeChips.shown
+        dualShadeChips.update(shown, progress)
+        if (shown == wasShown) return
+        // The date and the status icons have no tap of their own in the slim header, so they
+        // take the chip's tap while the chips are shown. The clock and the battery keep theirs on
+        // the chip of the side that is shown, see switchWithChip.
+        date.setOnClickListener(if (shown) View.OnClickListener { switchWithChip(false) } else null)
+        date.isClickable = shown
+        if (!largeScreenActive) {
+            systemIconsHoverContainer.setOnClickListener(
+                if (shown) View.OnClickListener { switchWithChip(true) } else null
+            )
+            systemIconsHoverContainer.isClickable = shown
+        }
+    }
+
+    /** Switches the dual shade to a side when its chip is tapped. */
+    fun interface DualShadeChipClickListener {
+        fun onChipClicked(toQs: Boolean)
+    }
+
+    var dualShadeChipClickListener: DualShadeChipClickListener? = null
+
+    /**
+     * As AOSP's dual shade chips do, a tap on the chip of the other side switches to it. Returns
+     * whether it did, so a tap on the chip of the side that is shown keeps its own action.
+     */
+    private fun switchWithChip(toQs: Boolean): Boolean {
+        if (!dualShadeChips.shown) return false
+        val onQs = dualShadeChips.progress >= 0.5f
+        if (onQs == toQs) return false
+        val listener = dualShadeChipClickListener ?: return false
+        listener.onChipClicked(toQs)
+        return true
     }
 
     private fun updateBatteryMode() {

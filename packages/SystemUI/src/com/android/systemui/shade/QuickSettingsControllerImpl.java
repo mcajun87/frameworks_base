@@ -84,6 +84,8 @@ import com.android.systemui.media.controls.domain.pipeline.MediaDataManager;
 import com.android.systemui.media.controls.ui.controller.MediaHierarchyManager;
 import com.android.systemui.plugins.FalsingManager;
 import com.android.systemui.plugins.qs.QS;
+import com.android.systemui.qs.LunarisQsMotion;
+import com.android.systemui.qs.shared.style.LiquidGlassShade;
 import com.android.systemui.res.R;
 import com.android.systemui.scene.shared.flag.SceneContainerFlag;
 import com.android.systemui.screenrecord.ScreenRecordUxController;
@@ -320,7 +322,7 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
     private int mOneFingerQuickSettingsIntercept;
     private final DualShadeController mDualShade;
     private int mDualShadeNotificationsTopMargin;
-    private int mQsPanelPaddingTop;
+    private int mColorOsHeaderExtra;
     private float mDualShadeAlpha = 1f;
 
     private final Region mInterceptRegion = new Region();
@@ -446,6 +448,7 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
         mJavaAdapter = javaAdapter;
         mTunerService = tunerService;
         mDualShade = dualShadeController;
+        mShadeHeaderController.setDualShadeChipClickListener(mDualShade::animateToPanel);
 
         mLockscreenShadeTransitionController.addCallback(new LockscreenShadeTransitionCallback());
 
@@ -491,7 +494,7 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
                 R.dimen.lockscreen_shade_qs_transition_distance);
         mDualShadeNotificationsTopMargin = mResources.getDimensionPixelSize(
                 R.dimen.dual_shade_notifications_top_margin);
-        mQsPanelPaddingTop = mResources.getDimensionPixelSize(R.dimen.qs_panel_padding_top);
+        mColorOsHeaderExtra = mResources.getDimensionPixelSize(R.dimen.qqs_coloros_header_extra);
         Log.d("b/445707756",
                 "loadDimens in QuickSettingsControllerImpl for display=" + getDisplayId()
                         + " mScrimCornerRadius=" + mScrimCornerRadius);
@@ -585,11 +588,42 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
     }
 
     int getDualShadeNotificationsTop() {
-        return (int) mQuickQsHeaderHeight + mQsPanelPaddingTop + mDualShadeNotificationsTopMargin;
+        return (int) mQuickQsHeaderHeight + getDualShadeHeaderExtra()
+                + mDualShadeNotificationsTopMargin;
     }
 
     int getDualShadeHeaderBottom() {
-        return mQsFrame.getTop() + (int) mQuickQsHeaderHeight + mQsPanelPaddingTop;
+        return mQsFrame.getTop() + (int) mQuickQsHeaderHeight + getDualShadeHeaderExtra();
+    }
+
+    /**
+     * Whether the dual shade keeps the slim header, the status row of the collapsed shade, above
+     * both of its sides. The ColorOS panel has a header for each side instead.
+     */
+    private boolean isSlimDualShadeHeader() {
+        return mDualShade.isActive() && !isColorOsPanel();
+    }
+
+    private boolean isColorOsPanel() {
+        return LiquidGlassShade.colorOsPanel(mPanelView.getContext()).getValue();
+    }
+
+    /**
+     * How much taller than the slim header the dual shade header is: the large clock of the
+     * ColorOS notifications header, which the notifications start under.
+     */
+    private int getDualShadeHeaderExtra() {
+        return isSlimDualShadeHeader() ? 0 : mColorOsHeaderExtra;
+    }
+
+    /**
+     * Where the header is in the dual shade: like ColorOS, the notifications side shows the
+     * collapsed ColorOS header with its large clock, and the quick settings side the expanded one
+     * under the panel buttons, following the switch between the two. The other panels keep the
+     * slim header on both sides.
+     */
+    private float getDualShadeHeaderFraction() {
+        return isColorOsPanel() ? mDualShadeAlpha : 0f;
     }
 
     boolean isPointInQsContent(float x, float y) {
@@ -599,6 +633,13 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
         View qsView = mQs.getView();
         return mQs.isPointInContent(x - mQsFrame.getX() - qsView.getX(),
                 y - mQsFrame.getY() - qsView.getY());
+    }
+
+    /** Bows the quick settings with a running dual shade switch, see QS#setDualShadeSwitchArc. */
+    void setDualShadeSwitchArc(float progress, boolean fromQs) {
+        if (mQs != null) {
+            mQs.setDualShadeSwitchArc(progress, fromQs);
+        }
     }
 
     void applyDualShadeProgress(float alpha, float translationX, boolean driveQs) {
@@ -614,7 +655,8 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
 
     private void updateDualShadeQsAlpha() {
         mQsFrame.setAlpha(mDualShade.isActive()
-                ? mDualShadeAlpha * ShadeInterpolation.getContentAlpha(mShadeExpandedFraction)
+                ? LunarisQsMotion.panelSwipeAlpha(mDualShadeAlpha)
+                        * ShadeInterpolation.getContentAlpha(mShadeExpandedFraction)
                 : mDualShadeAlpha);
     }
 
@@ -1214,7 +1256,9 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
                 ? getLockscreenShadeDragProgress()
                 : mShadeExpandedFraction;
         mShadeHeaderController.setShadeExpandedFraction(shadeExpandedFraction);
-        mShadeHeaderController.setQsExpandedFraction(dualShade ? 1f : qsExpansionFraction);
+        mShadeHeaderController.setQsExpandedFraction(
+                dualShade ? getDualShadeHeaderFraction() : qsExpansionFraction);
+        mShadeHeaderController.setDualShadeChips(isSlimDualShadeHeader(), mDualShadeAlpha);
         mShadeHeaderController.setQsVisible(mVisible);
         updateDualShadeQsAlpha();
 
