@@ -9,34 +9,25 @@ permissions:
   contents: write
 
 concurrency:
-  group: sync-sync-cnb-frameworks-base
+  group: sync-frameworks-base-cnb
   cancel-in-progress: false
 
 jobs:
-  sync_latest_from_upstream:
-    name: sync_latest_from_upstream
-    runs-on: ubuntu-latest
+  sync:
+    name: Align with upstream
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
-    if: ${{ github.repository_owner == 'mcajun87' }}
-
-    env:
-      UPSTREAM_URL: "https://github.com/Evolution-X/frameworks_base"
-      TARGET_BRANCHES: "cnb"
-      UPSTREAM_BRANCHES: "cnb"
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
     steps:
-      - name: Poll upstream and sync when it moves
+      - name: Align and push
+        env:
+          UPSTREAM: https://github.com/Evolution-X/frameworks_base.git
+          BRANCH: cnb
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -uo pipefail
-
-          FORK="https://github.com/${GITHUB_REPOSITORY}.git"
-          UPSTREAM="${UPSTREAM_URL}"
           WORK="${RUNNER_TEMP}/repo"
-          DONEFILE="${WORK}.done"
           DEADLINE=$(( $(date +%s) + 3300 ))
-          read -r -a TARGETS <<< "${TARGET_BRANCHES}"
-          read -r -a UPS <<< "${UPSTREAM_BRANCHES}"
+          FORK="https://github.com/${GITHUB_REPOSITORY}.git"
 
           if [ -n "${GH_TOKEN:-}" ]; then
             echo "::add-mask::${GH_TOKEN}"
@@ -45,120 +36,61 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          api_compare() {
-            if [ -z "${GH_TOKEN:-}" ]; then
+          fetch_upstream() {
+            local i
+            for i in 1 2 3 4 5; do
+              if git -C "${WORK}" fetch --quiet --no-tags upstream "+refs/heads/${BRANCH}:refs/remotes/upstream/${BRANCH}"; then
+                return 0
+              fi
+              echo "fetch upstream failed (try ${i}), waiting"
+              sleep 10
+            done
+            return 1
+          }
+
+          align() {
+            local up
+            up=$(git -C "${WORK}" rev-parse "refs/remotes/upstream/${BRANCH}") || return 1
+            if ! git -C "${WORK}" read-tree -u --reset "refs/remotes/upstream/${BRANCH}"; then
+              echo "::error::read-tree failed"
+              return 1
+            fi
+            if ! git -C "${WORK}" checkout -q HEAD -- .github; then
+              echo "::error::restore .github failed"
+              return 1
+            fi
+            git -C "${WORK}" add -A
+            if git -C "${WORK}" diff --cached --quiet; then
+              echo "already aligned with upstream/${BRANCH} ${up:0:7}"
               return 0
             fi
-            curl -sS -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/compare/$1...$2" 2>/dev/null | jq -r '.status // empty' 2>/dev/null
-          }
-
-          ensure_repo() {
-            if [ ! -d "${WORK}/.git" ]; then
-              echo "First clone, please wait"
-              git clone --quiet "${FORK}" "${WORK}" || return 1
-              git -C "${WORK}" remote add upstream "${UPSTREAM}" || return 1
-              echo "Clone finished"
+            if ! git -C "${WORK}" commit -q -m "sync: follow upstream ${up}"; then
+              echo "::error::commit failed"
+              return 1
             fi
+            if ! git -C "${WORK}" push --quiet origin "HEAD:refs/heads/${BRANCH}"; then
+              echo "::error::push failed"
+              return 1
+            fi
+            echo "pushed $(git -C "${WORK}" rev-parse --short HEAD) -> ${BRANCH}"
           }
 
-          diff_branches() {
-            local out="" i t u a b st done_sha
-            for i in "${!TARGETS[@]}"; do
-              t="${TARGETS[$i]}"
-              u="${UPS[$i]}"
-              a=$(git ls-remote "${UPSTREAM}" "refs/heads/${u}" 2>/dev/null | cut -f1)
-              b=$(git ls-remote "${FORK}" "refs/heads/${t}" 2>/dev/null | cut -f1)
-              echo "${t} <- ${u} | upstream=${a:-NULL} fork=${b:-NULL}" >&2
-              if [ -z "${a}" ]; then
-                echo "::error::upstream branch ${u} not found" >&2
-                return 2
-              fi
-              if [ -n "${b}" ] && [ "${a}" = "${b}" ]; then
-                continue
-              fi
-              if [ -n "${b}" ]; then
-                st=$(api_compare "${a}" "${b}")
-                if [ "${st}" = "ahead" ] || [ "${st}" = "identical" ]; then
-                  echo "${t} <- ${u} | fork already contains upstream" >&2
-                  echo "${t}=${a}" >> "${DONEFILE}"
-                  continue
-                fi
-                if [ -n "${st}" ]; then
-                  echo "${t} <- ${u} | compare status=${st}" >&2
-                fi
-              fi
-              done_sha=$(grep -F "${t}=" "${DONEFILE}" 2>/dev/null | cut -d= -f2)
-              if [ -n "${done_sha}" ] && [ "${done_sha}" = "${a}" ]; then
-                continue
-              fi
-              out="${out} ${i}"
-            done
-            echo "${out}"
-            return 0
-          }
-
-          do_sync() {
-            local idxs="$1" i t u before after
-            ensure_repo || { echo "::error::clone failed" >&2; return 1; }
-            git -C "${WORK}" fetch --quiet origin "+refs/heads/*:refs/remotes/origin/*" || { echo "::error::fetch origin failed" >&2; return 1; }
-            for i in ${idxs}; do
-              t="${TARGETS[$i]}"
-              u="${UPS[$i]}"
-              echo "::group::sync ${t} <- ${u}"
-              if ! git -C "${WORK}" fetch --quiet upstream "+refs/heads/${u}:refs/remotes/upstream/${u}" --no-tags; then
-                echo "::error::fetch upstream/${u} failed"
-                echo "::endgroup::"
-                return 1
-              fi
-              if git -C "${WORK}" rev-parse --verify --quiet "refs/remotes/origin/${t}" >/dev/null; then
-                if ! git -C "${WORK}" checkout --force -B "${t}" "refs/remotes/origin/${t}"; then
-                  echo "::error::checkout ${t} failed"
-                  echo "::endgroup::"
-                  return 1
-                fi
-              else
-                echo "fork branch ${t} not found, create it from upstream"
-                if ! git -C "${WORK}" checkout --force -B "${t}" "refs/remotes/upstream/${u}"; then
-                  echo "::error::create ${t} failed"
-                  echo "::endgroup::"
-                  return 1
-                fi
-              fi
-              before=$(git -C "${WORK}" rev-parse HEAD)
-              if ! git -C "${WORK}" merge --no-edit "refs/remotes/upstream/${u}"; then
-                echo "::error::merge conflict, nothing pushed. Conflicted files:"
-                git -C "${WORK}" status --short | grep -E '^(UU|AA|DU|UD|AU|UA)' || true
-                git -C "${WORK}" merge --abort >/dev/null 2>&1 || true
-                echo "::endgroup::"
-                return 1
-              fi
-              after=$(git -C "${WORK}" rev-parse HEAD)
-              if [ "${before}" = "${after}" ]; then
-                echo "${t} already contains upstream/${u}, nothing to push"
-              else
-                if ! git -C "${WORK}" push --quiet origin "HEAD:refs/heads/${t}"; then
-                  echo "::error::push ${t} failed"
-                  echo "::endgroup::"
-                  return 1
-                fi
-                echo "Pushed ${t} -> $(git -C "${WORK}" rev-parse --short HEAD)"
-              fi
-              echo "${t}=$(git -C "${WORK}" rev-parse "refs/remotes/upstream/${u}")" >> "${DONEFILE}"
-              echo "::endgroup::"
-            done
-          }
+          if ! git clone --quiet "${FORK}" "${WORK}"; then
+            echo "::error::clone failed"
+            exit 1
+          fi
+          git -C "${WORK}" remote add upstream "${UPSTREAM}"
 
           while [ "$(date +%s)" -lt "${DEADLINE}" ]; do
-            idxs=$(diff_branches) || exit 1
-            if [ -z "${idxs}" ]; then
-              echo "No update"
-            else
-              echo "Upstream moved, start syncing"
-              do_sync "${idxs}" || exit 1
+            if ! fetch_upstream; then
+              echo "::warning::upstream unreachable this round, retry in 60s"
+              sleep 60
               continue
+            fi
+            if ! align; then
+              exit 1
             fi
             sleep 300
           done
 
-          echo "55 min budget reached, exit normally, next hourly run continues"
+          echo "55 min budget reached, next hourly run continues"
