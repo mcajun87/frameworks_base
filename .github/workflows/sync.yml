@@ -89,8 +89,9 @@ jobs:
               sleep 60
               continue
             fi
-            align
-            case "$?" in
+            rc=0
+            align || rc=$?
+            case "${rc}" in
               0) IDLE=0 ;;
               3) IDLE=$((IDLE + 1)) ;;
               *) exit 1 ;;
