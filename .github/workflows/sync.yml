@@ -62,7 +62,7 @@ jobs:
             git -C "${WORK}" add -A
             if git -C "${WORK}" diff --cached --quiet; then
               echo "already aligned with upstream/${BRANCH} ${up:0:7}"
-              return 0
+              return 3
             fi
             if ! git -C "${WORK}" commit -q -m "sync: follow upstream ${up}"; then
               echo "::error::commit failed"
@@ -73,6 +73,7 @@ jobs:
               return 1
             fi
             echo "pushed $(git -C "${WORK}" rev-parse --short HEAD) -> ${BRANCH}"
+            return 0
           }
 
           if ! git clone --quiet "${FORK}" "${WORK}"; then
@@ -81,16 +82,22 @@ jobs:
           fi
           git -C "${WORK}" remote add upstream "${UPSTREAM}"
 
+          IDLE=0
           while [ "$(date +%s)" -lt "${DEADLINE}" ]; do
             if ! fetch_upstream; then
               echo "::warning::upstream unreachable this round, retry in 60s"
               sleep 60
               continue
             fi
-            if ! align; then
-              exit 1
+            align
+            case "$?" in
+              0) IDLE=0 ;;
+              3) IDLE=$((IDLE + 1)) ;;
+              *) exit 1 ;;
+            esac
+            if [ "${IDLE}" -ge 3 ]; then
+              echo "no update for ${IDLE} rounds, stop early"
+              break
             fi
             sleep 300
           done
-
-          echo "55 min budget reached, next hourly run continues"
