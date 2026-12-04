@@ -113,6 +113,7 @@ import com.android.systemui.qs.panels.ui.compose.infinitegrid.ColorOSSliderFill
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.LocalColorOSGlassBlur
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.colorOSGlassBlur
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.colorOSGlassTileMaterial
+import com.android.systemui.qs.panels.ui.compose.infinitegrid.colorOSSwitchArc
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.colorOSTileRim
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.rememberColorOSGlassBlur
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.CommonTileDefaults
@@ -367,7 +368,9 @@ internal fun ContentScope.ColorOSQuickSettingsLayout(
                             TileGrid(
                                 tiles = rest,
                                 modifier =
-                                    Modifier.colorOSModuleReveal(4, reveal)
+                                    // The pager clips its pages, so the grid bows as one.
+                                    Modifier.colorOSSwitchArc()
+                                        .colorOSModuleReveal(4, reveal)
                                         .fillMaxWidth()
                                         .padding(top = ColorOSGridTopPadding),
                                 listening = listening,
@@ -398,63 +401,8 @@ private fun rememberColorOSFixedTiles(
 }
 
 /**
- * The quick settings of the collapsed shade in the ColorOS style: the three top modules of the
- * panel, laid out as the panel lays them out, so the collapsed shade shows the top of the panel
- * and not the stock tiles. They cascade in with the shade as it is pulled, and their glass, a
- * window blur that takes no fade of its own, follows [glassAlpha].
- */
-@Composable
-internal fun ContentScope.ColorOSQuickQuickSettings(
-    tiles: List<TileViewModel>,
-    infiniteGridLayout: InfiniteGridLayout,
-    brightnessViewModel: BrightnessSliderViewModel,
-    audioVolumeInteractor: AudioVolumeInteractor,
-    showMedia: Boolean,
-    media: @Composable (Modifier) -> Unit,
-    mediaHost: @Composable (Modifier) -> Unit,
-    listening: () -> Boolean,
-    glassAlpha: () -> Float,
-    expansion: () -> Float,
-    onOpenDevices: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val (fixed, pillTile) = rememberColorOSFixedTiles(tiles)
-    // The fixed tiles are not part of a grid, so make them listen ourselves.
-    TileListener(fixed + listOfNotNull(pillTile), listening)
-    val reveal: () -> Float = { colorOSExpansionReveal(expansion()) }
-    val glassBlur = rememberColorOSGlassBlur(glassAlpha)
-    val glass = colorOSGlass(blurred = glassBlur != null)
-    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-        // The panel's four equal columns; the collapsed shade has the room for full size tiles.
-        val columnSize = (maxWidth - ColorOSGap * 3) / 4
-        CompositionLocalProvider(
-            LocalColorOSTileSize provides columnSize,
-            LocalColorOSGlassBlur provides glassBlur,
-        ) {
-            ColorOSTopModules(
-                fixed = fixed,
-                pillTile = pillTile,
-                infiniteGridLayout = infiniteGridLayout,
-                brightnessViewModel = brightnessViewModel,
-                audioVolumeInteractor = audioVolumeInteractor,
-                showMedia = showMedia,
-                media = media,
-                mediaHost = mediaHost,
-                listening = listening,
-                reveal = reveal,
-                glass = glass,
-                tileSize = columnSize,
-                columnSize = columnSize,
-                onOpenDevices = onOpenDevices,
-            )
-        }
-    }
-}
-
-/**
  * The three top modules of the ColorOS panel: the Wi-Fi and Bluetooth tiles, the media card with
- * the tall sliders, and My Devices with the ringer switch. The expanded panel and the collapsed
- * shade lay them out the same.
+ * the tall sliders, and My Devices with the ringer switch.
  */
 @Composable
 internal fun ContentScope.ColorOSTopModules(
@@ -480,7 +428,7 @@ internal fun ContentScope.ColorOSTopModules(
                 ColorOSModuleGlass(1, reveal) {
                     Row(
                         horizontalArrangement = spacedBy(ColorOSGap),
-                        modifier = Modifier.colorOSModuleReveal(1, reveal),
+                        modifier = Modifier.colorOSSwitchArc().colorOSModuleReveal(1, reveal),
                     ) {
                         fixed.forEach { tile ->
                             with(infiniteGridLayout) {
@@ -500,7 +448,8 @@ internal fun ContentScope.ColorOSTopModules(
                 Row(
                     horizontalArrangement = spacedBy(ColorOSGap),
                     modifier =
-                        Modifier.colorOSModuleReveal(2, reveal)
+                        Modifier.colorOSSwitchArc()
+                            .colorOSModuleReveal(2, reveal)
                             .fillMaxWidth()
                             .height(moduleHeight),
                 ) {
@@ -542,7 +491,7 @@ internal fun ContentScope.ColorOSTopModules(
             ColorOSModuleGlass(3, reveal) {
                 Row(
                     horizontalArrangement = spacedBy(ColorOSGap),
-                    modifier = Modifier.colorOSModuleReveal(3, reveal),
+                    modifier = Modifier.colorOSSwitchArc().colorOSModuleReveal(3, reveal),
                 ) {
                     if (pillTile != null) {
                         with(infiniteGridLayout) {

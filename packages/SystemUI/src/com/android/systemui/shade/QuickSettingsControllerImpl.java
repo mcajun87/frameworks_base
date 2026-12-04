@@ -623,7 +623,27 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
      * slim header on both sides.
      */
     private float getDualShadeHeaderFraction() {
-        return isColorOsPanel() ? mDualShadeAlpha : 0f;
+        // The headers swap in the middle of the switch, where neither shows, see
+        // updateDualShadeSideHeader. Morphing one into the other squeezed the large clock.
+        return isColorOsPanel() && mDualShadeAlpha >= 0.5f ? 1f : 0f;
+    }
+
+    /**
+     * Moves the ColorOS header with its side of the dual shade while it switches, as the panels
+     * move: the header of the side being left slides out with it and fades out by the middle of the
+     * switch, and the header of the other side then comes in with that side.
+     */
+    private void updateDualShadeSideHeader(boolean dualShade) {
+        if (!dualShade || !isColorOsPanel()) {
+            mShadeHeaderController.setDualShadeSideHeader(1f, 0f);
+            return;
+        }
+        final float p = mDualShadeAlpha;
+        final float width = mPanelView.getWidth();
+        final float sign = mPanelView.isLayoutRtl() ? -1f : 1f;
+        final float translation = p >= 0.5f ? sign * (1f - p) * width : -sign * p * width;
+        mShadeHeaderController.setDualShadeSideHeader(
+                LunarisQsMotion.panelSwipeAlpha(Math.abs(2f * p - 1f)), translation);
     }
 
     boolean isPointInQsContent(float x, float y) {
@@ -1184,8 +1204,8 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
     }
 
     private void setQsFullScreen(boolean qsFullScreen) {
-        mShadeRepository.setLegacyQsFullscreen(qsFullScreen);
         final boolean stackQsFullScreen = qsFullScreen && !mDualShade.isActive();
+        mShadeRepository.setLegacyQsFullscreen(stackQsFullScreen);
         mNotificationStackScrollLayoutController.setQsFullScreen(stackQsFullScreen);
         if (!SceneContainerFlag.isEnabled()) {
             mNotificationStackScrollLayoutController.setScrollingEnabled(
@@ -1259,6 +1279,7 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
         mShadeHeaderController.setQsExpandedFraction(
                 dualShade ? getDualShadeHeaderFraction() : qsExpansionFraction);
         mShadeHeaderController.setDualShadeChips(isSlimDualShadeHeader(), mDualShadeAlpha);
+        updateDualShadeSideHeader(dualShade);
         mShadeHeaderController.setQsVisible(mVisible);
         updateDualShadeQsAlpha();
 
@@ -1659,9 +1680,36 @@ public class QuickSettingsControllerImpl implements QuickSettingsController, Dum
         return (int) totalHeight;
     }
 
+    /**
+     * How much taller than the slim header the collapsed header of the combined shade is: the
+     * large clock of the ColorOS panel, which the notifications start under. The large screen
+     * header and the split shade have no such header.
+     */
+    private int getCombinedShadeHeaderExtra() {
+        if (mSplitShadeEnabled || mUseLargeScreenShadeHeader) {
+            return 0;
+        }
+        return isColorOsPanel() ? mColorOsHeaderExtra : 0;
+    }
+
+    /**
+     * The lowest the notifications are clipped at while they scroll: the bottom of the header. In
+     * the ColorOS panel the header is taller than the slim one by its large clock, in the dual
+     * shade and in the combined shade, which the notifications would otherwise scroll over.
+     */
+    private float getHeaderClipFloor() {
+        float headerHeight = mQuickQsHeaderHeight;
+        if (mBarState != KEYGUARD) {
+            headerHeight += mDualShade.isActive()
+                    ? getDualShadeHeaderExtra()
+                    : getCombinedShadeHeaderExtra();
+        }
+        return headerHeight * mAmbientState.getExpansionFraction();
+    }
+
     private float getEdgePosition() {
         // TODO: replace StackY with unified calculation
-        return Math.max(mQuickQsHeaderHeight * mAmbientState.getExpansionFraction(),
+        return Math.max(getHeaderClipFloor(),
                 mAmbientState.getStackY()
                         // need to adjust for extra margin introduced by large screen shade header
                         + mAmbientState.getStackTopMargin() * mAmbientState.getExpansionFraction()

@@ -73,7 +73,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.approachLayout
@@ -145,6 +144,7 @@ import com.android.systemui.lifecycle.repeatWhenAttached
 import com.android.systemui.lifecycle.setSnapshotBinding
 import com.android.systemui.log.table.TableLogBuffer
 import com.android.systemui.media.controls.domain.pipeline.MediaDataManager
+import com.android.systemui.media.controls.shared.model.MediaData
 import com.android.systemui.media.controls.ui.view.MediaHost
 import com.android.systemui.media.dialog.MediaOutputDialogManager
 import com.android.systemui.media.remedia.shared.flag.MediaControlsInComposeFlag
@@ -184,14 +184,17 @@ import com.android.systemui.qs.panels.ui.compose.EditMode
 import com.android.systemui.qs.panels.ui.compose.QsCirclesMediaRow
 import com.android.systemui.qs.panels.ui.compose.QuickQuickSettings
 import com.android.systemui.qs.panels.ui.compose.TileGrid
+import com.android.systemui.qs.panels.ui.compose.infinitegrid.ColorOSSwitchArc
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.InfiniteGridLayout
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.LocalColorOSQsStyle
+import com.android.systemui.qs.panels.ui.compose.infinitegrid.LocalColorOSSwitchArc
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.LocalQsBrightness
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.LocalNothingQsOsColors
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.LocalNothingQsStyle
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.LocalNothingSliderContent
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.LocalQsPanelStyle
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.LocalRemixQsStyle
+import com.android.systemui.qs.shared.style.LocalGlassBlurAlpha
 import com.android.systemui.qs.shared.style.liquidGlassOn
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.NothingSliderKind
 import com.android.systemui.qs.panels.ui.compose.infinitegrid.rememberNothingLayout
@@ -261,6 +264,7 @@ constructor(
     private var dualShadeLayout by mutableStateOf(false)
     private var switchArcProgress by mutableFloatStateOf(-1f)
     private var switchArcFromQs by mutableStateOf(false)
+    private val colorOSSwitchArc = ColorOSSwitchArc({ switchArcProgress }, { switchArcFromQs })
     private val composeViewPositionOnScreen = Rect()
     private val scrollState = ScrollState(0)
     private val locationTemp = IntArray(2)
@@ -270,6 +274,12 @@ constructor(
 
     /** The MyUI, Harmony and One UI panels have their own tiles and sliders too, so QQS fades out. */
     private var myUiQsStyle by mutableStateOf(false)
+
+    /**
+     * Whether the One UI panel is picked. Its collapsed shade draws the One UI brightness pill, so
+     * the slider moves into the panel instead of fading out.
+     */
+    private var oneUiQsStyle by mutableStateOf(false)
 
     /**
      * Whether the Nothing style draws its sliders inside the tile grid, so the QS scene has no
@@ -286,11 +296,15 @@ constructor(
     /** Media sessions for the ColorOS-style QS media card. */
     private val colorOSMediaSessions = ColorOSMediaSessions()
 
-    /** The session the Remix Media tile draws while the media controls are not in compose. */
+    /**
+     * The session the Remix Media tile and the media cards of the styled panels draw while the
+     * media controls are not in compose.
+     */
     private val legacyMediaSource =
         LegacyMediaSource(
             current = { colorOSMediaSessions.current },
             open = { intent -> activityStarter.postStartActivityDismissingKeyguard(intent) },
+            outputSwitcher = { mediaData -> showMediaOutput(mediaData) },
         )
 
     /**
@@ -350,6 +364,8 @@ constructor(
                                     panelStyle == QsPanelStyle.HARMONY ||
                                     panelStyle == QsPanelStyle.ONEUI
                             SideEffect { myUiQsStyle = myUiStyle }
+                            val oneUiStyle = panelStyle == QsPanelStyle.ONEUI
+                            SideEffect { oneUiQsStyle = oneUiStyle }
                             val nothingStyle = panelStyle == QsPanelStyle.NOTHING
                             val remixStyle = panelStyle == QsPanelStyle.REMIX
                             val remixLook by
@@ -361,6 +377,8 @@ constructor(
                             CompositionLocalProvider(
                                 LocalQsPanelStyle provides panelStyle,
                                 LocalColorOSQsStyle provides colorOSStyle,
+                                LocalColorOSSwitchArc provides
+                                    (if (colorOSStyle) colorOSSwitchArc else null),
                                 LocalNothingQsStyle provides nothingStyle,
                                 LocalRemixQsStyle provides remixStyle,
                                 LocalQsStyle provides
@@ -485,7 +503,8 @@ constructor(
                         from(QuickQuickSettings, QuickSettings) {
                             // The ColorOS layout puts tiles in different places and shapes than QQS,
                             // so morphing each tile across makes them fly over each other. There,
-                            // QQS fades out and the panel fades/slides in.
+                            // the panel fades/slides in, as the ColorOS QQS has no tiles of its
+                            // own.
                             quickQuickSettingsToQuickSettings(
                                 animateTilesExpansion = {
                                     viewModel.animateTilesExpansion &&
@@ -493,11 +512,16 @@ constructor(
                                         !myUiQsStyle
                                 },
                                 // The ColorOS panel has its own slider, and the Nothing one draws its
-                                // sliders in the grid, so the QQS one fades out.
+                                // sliders in the grid, so the QQS one fades out. The One UI one is
+                                // the same pill in both scenes, so it moves into the panel.
                                 fadeOutBrightnessSlider = {
-                                    colorOSQsStyle || myUiQsStyle || nothingSlidersInGrid
+                                    colorOSQsStyle ||
+                                        (myUiQsStyle && !oneUiQsStyle) ||
+                                        nothingSlidersInGrid
                                 },
-                                fadeOutQqsTiles = { colorOSQsStyle || myUiQsStyle },
+                                fadeOutQqsTiles = { myUiQsStyle },
+                                // The modules of the ColorOS panel fade in by themselves.
+                                cascadeQsContent = { colorOSQsStyle },
                             )
                         }
                         to(SceneKeys.EditMode) {
@@ -557,7 +581,7 @@ constructor(
             scene(QuickSettings, alwaysCompose = true) {
                 LaunchedEffect(Unit) { viewModel.onQSOpen() }
                 Element(QuickSettings.rootElementKey, Modifier) {
-                    ColorOSOverscroll { QuickSettingsElement() }
+                    ColorOSOverscroll { PanelGlassFade { QuickSettingsElement() } }
                 }
             }
 
@@ -565,7 +589,9 @@ constructor(
                 LaunchedEffect(Unit) { viewModel.onQQSOpen() }
                 // Cannot pass the element modifier in because the top element has a `testTag`
                 // and this would overwrite it.
-                Element(QuickQuickSettings.rootElementKey, Modifier) { QuickQuickSettingsElement() }
+                Element(QuickQuickSettings.rootElementKey, Modifier) {
+                    PanelGlassFade { QuickQuickSettingsElement() }
+                }
             }
 
             scene(SceneKeys.EditMode) {
@@ -799,9 +825,11 @@ constructor(
     }
 
     /**
-     * Bows the panel with a running dual shade switch, as the notification rows bow with it
-     * (Lunaris' preparePanelSwipeCanvas): the content is drawn in thin bands across the panel,
-     * each shifted sideways by its depth on screen, so the lower part trails the switch more.
+     * Moves the panel with a running dual shade switch as the notification rows bow with it
+     * (Lunaris' panel row offset): the panel trails the switch by the depth of its middle on
+     * screen, in one piece. Drawing it in thin bands, each shifted by its own depth, cut the
+     * tiles, sliders and text in between apart mid-switch. The ColorOS panel bows its rows
+     * itself, see colorOSSwitchArc.
      */
     @Composable
     private fun Modifier.switchArc(): Modifier {
@@ -810,21 +838,15 @@ constructor(
         return onGloballyPositioned { topInWindow = it.positionInWindow().y }
             .drawWithContent {
                 val progress = switchArcProgress
-                if (progress < 0f || size.height <= 0f) {
+                if (progress < 0f || size.height <= 0f || colorOSQsStyle) {
                     drawContent()
                     return@drawWithContent
                 }
                 val rootHeight = rootView.height.coerceAtLeast(1).toFloat()
-                val band = size.height / SwitchArcBands
-                for (i in 0 until SwitchArcBands) {
-                    val top = band * i
-                    val depth = (topInWindow + top + band / 2f) / rootHeight
-                    val shift =
-                        LunarisQsMotion.panelRowOffset(progress, switchArcFromQs, depth, size.width)
-                    clipRect(-size.width, top, size.width * 2f, top + band) {
-                        translate(left = shift) { this@drawWithContent.drawContent() }
-                    }
-                }
+                val depth = (topInWindow + size.height / 2f) / rootHeight
+                val shift =
+                    LunarisQsMotion.panelRowOffset(progress, switchArcFromQs, depth, size.width)
+                translate(left = shift) { this@drawWithContent.drawContent() }
             }
     }
 
@@ -891,7 +913,6 @@ constructor(
 
     @Composable
     private fun ContentScope.QuickQuickSettingsElement(modifier: Modifier = Modifier) {
-        val launchProgress by shadeAnimationInteractor.launchProgress.collectAsStateWithLifecycle()
         val qqsPadding = viewModel.qqsHeaderHeight
         val bottomPadding = viewModel.qqsBottomPadding
         // The ColorOS collapsed header runs below its fixed height with the large clock and the
@@ -991,8 +1012,23 @@ constructor(
                     }
 
                 val BrightnessSlider: @Composable () -> Unit = {
-                    Element(Elements.BrightnessSlider, modifier = modifier) {
-                        BrightnessSlider(viewModel, layoutState)
+                    if (LocalQsPanelStyle.current == QsPanelStyle.ONEUI) {
+                        // The One UI pill of the panel, so the collapsed shade does not show the
+                        // stock slider and it keeps its shape as it moves into the panel.
+                        Element(
+                            Elements.BrightnessSlider,
+                            modifier =
+                                Modifier.fillMaxWidth().height { OneUiSliderHeight.roundToPx() },
+                        ) {
+                            OneUiBrightnessSlider(
+                                viewModel.containerViewModel.brightnessSliderViewModel,
+                                Modifier.fillMaxSize(),
+                            )
+                        }
+                    } else {
+                        Element(Elements.BrightnessSlider, modifier = modifier) {
+                            BrightnessSlider(viewModel, layoutState)
+                        }
                     }
                 }
                 if (viewModel.isQsEnabled) {
@@ -1006,7 +1042,10 @@ constructor(
                                 .padding(horizontal = qsHorizontalMargin())
                     ) {
                         // The MyUI and Harmony panels keep their header on screen while QS
-                        // collapses, so the collapsed shade is the top of the panel.
+                        // collapses, so the collapsed shade is the top of the panel. The ColorOS
+                        // one has nothing under its header, in the combined shade as in the dual
+                        // shade: as on ColorOS, its tiles only go in the expanded panel, which
+                        // is the control center of its own.
                         val headerStyle = styledHeaderStyle()
                         if (headerStyle != null) {
                             // As with ColorOS, the notifications side of the dual shade has no
@@ -1014,14 +1053,7 @@ constructor(
                             if (!dualShadeLayout) {
                                 PanelStyleHeader(headerStyle, title = false)
                             }
-                        } else if (LocalColorOSQsStyle.current) {
-                            // The top of the ColorOS panel. The notifications side of the dual
-                            // shade has no quick settings at all, as on ColorOS, where the
-                            // control center is a shade of its own.
-                            if (!dualShadeLayout) {
-                                ColorOSCollapsedQuickSettings(isListening, { launchProgress })
-                            }
-                        } else {
+                        } else if (!LocalColorOSQsStyle.current) {
                             QuickQuickSettingsLayout(
                                 brightness =
                                     if (viewModel.brightnessInGrid) { {} } else BrightnessSlider,
@@ -1061,63 +1093,7 @@ constructor(
         }
     }
 
-    /**
-     * The quick settings of the collapsed shade in the ColorOS style: the top modules of the
-     * panel, with the same media card, and the stock media host hidden under it so the media
-     * animation of the shade still has a place to land.
-     */
-    @Composable
-    private fun ContentScope.ColorOSCollapsedQuickSettings(
-        isListening: () -> Boolean,
-        launchProgress: () -> Float,
-    ) {
-        val containerViewModel = viewModel.containerViewModel
-        ColorOSQuickQuickSettings(
-            tiles = containerViewModel.tileGridViewModel.tileViewModels,
-            infiniteGridLayout = infiniteGridLayout,
-            brightnessViewModel = containerViewModel.brightnessSliderViewModel,
-            audioVolumeInteractor = audioVolumeInteractor,
-            showMedia = viewModel.qqsMediaVisible && colorOSMediaSessions.current != null,
-            media = { mediaModifier -> ColorOSMedia(mediaModifier) },
-            mediaHost = { hostModifier ->
-                if (viewModel.qqsMediaVisible) {
-                    MediaObject(
-                        mediaHost = viewModel.qqsMediaHost,
-                        modifier = hostModifier.graphicsLayer { alpha = 0f },
-                        mediaViewModelFactory = viewModel.mediaViewModelFactory,
-                        mediaPresentationStyle = MediaPresentationStyle.Compressed,
-                        onSwipeToDismiss = viewModel::onMediaSwipeToDismiss,
-                        behavior = viewModel.qqsMediaUiBehavior,
-                        visible = isListening,
-                        location = Media.Location.SHADE,
-                        expansion = { 0f },
-                    )
-                }
-            },
-            listening = isListening,
-            // The same margins as the panel, so the modules line up with its top.
-            modifier = Modifier.padding(horizontal = 23.dp),
-            // The glass fades out with the collapsed shade as the panel takes over.
-            glassAlpha = {
-                if (viewModel.isQsVisibleAndAnyShadeExpanded && !viewModel.isEditing) {
-                    viewModel.viewAlpha *
-                        (1f - viewModel.expansionState.progress) *
-                        colorOSLaunchGlassFade(launchProgress())
-                } else {
-                    0f
-                }
-            },
-            expansion = { viewModel.panelExpansionFraction },
-            onOpenDevices = {
-                activityStarter.postStartActivityDismissingKeyguard(
-                    Intent(Settings.ACTION_BLUETOOTH_SETTINGS),
-                    /* delay= */ 0,
-                )
-            },
-        )
-    }
-
-    /** The ColorOS media card of the playing session, in the panel and the collapsed shade. */
+    /** The ColorOS media card of the playing session, in the panel. */
     @Composable
     private fun ColorOSMedia(mediaModifier: Modifier) {
         val data = colorOSMediaSessions.current ?: return
@@ -1127,27 +1103,31 @@ constructor(
             data = data,
             artFill = colorOSArtFill,
             onOpen = { intent -> activityStarter.postStartActivityDismissingKeyguard(intent) },
-            onOutputSwitcher = { mediaData ->
-                // Same as the stock player: the app's own output intent when it has one, the
-                // system output switcher otherwise.
-                val deviceIntent = mediaData.device?.intent
-                if (deviceIntent != null) {
-                    if (deviceIntent.isActivity) {
-                        activityStarter.postStartActivityDismissingKeyguard(deviceIntent)
-                    }
-                } else {
-                    mediaOutputDialogManager.createAndShow(
-                        mediaData.packageName,
-                        /* aboveStatusBar= */ true,
-                        /* view= */ null,
-                        UserHandle.getUserHandleForUid(mediaData.appUid),
-                        mediaData.token,
-                        /* useSystemColors= */ false,
-                    )
-                }
-            },
+            onOutputSwitcher = ::showMediaOutput,
             modifier = mediaModifier,
         )
+    }
+
+    /**
+     * Same as the stock player: the app's own output intent when it has one, the system output
+     * switcher otherwise.
+     */
+    private fun showMediaOutput(mediaData: MediaData) {
+        val deviceIntent = mediaData.device?.intent
+        if (deviceIntent != null) {
+            if (deviceIntent.isActivity) {
+                activityStarter.postStartActivityDismissingKeyguard(deviceIntent)
+            }
+        } else {
+            mediaOutputDialogManager.createAndShow(
+                mediaData.packageName,
+                /* aboveStatusBar= */ true,
+                /* view= */ null,
+                UserHandle.getUserHandleForUid(mediaData.appUid),
+                mediaData.token,
+                /* useSystemColors= */ false,
+            )
+        }
     }
 
     /** The panel style whose header stays on screen as QS collapses, or null for the others. */
@@ -1191,6 +1171,30 @@ constructor(
                 }
             }
         }
+    }
+
+    /**
+     * Fades the glass of the tiles in [content] out like the ColorOS glass while an activity opens
+     * from the shade, and hides it whenever the panel is. The MyUI, Harmony and One UI panels draw
+     * their tile backgrounds as blur regions of the window, which SurfaceFlinger draws and which do
+     * not follow the alpha of the content. The shade is closed in a single step when the launch
+     * ends, so without this the backgrounds stayed over the app for a few frames and flickered.
+     */
+    @Composable
+    private fun PanelGlassFade(content: @Composable () -> Unit) {
+        val launchProgress by shadeAnimationInteractor.launchProgress.collectAsStateWithLifecycle()
+        val outer = LocalGlassBlurAlpha.current
+        val alpha =
+            remember(outer) {
+                {
+                    if (viewModel.isQsVisibleAndAnyShadeExpanded) {
+                        outer() * viewModel.viewAlpha * colorOSLaunchGlassFade(launchProgress)
+                    } else {
+                        0f
+                    }
+                }
+            }
+        CompositionLocalProvider(LocalGlassBlurAlpha provides alpha, content = content)
     }
 
     /**
@@ -1255,7 +1259,7 @@ constructor(
                             QuickSettingsOverlayHeader(
                                 viewModel = viewModel.containerViewModel.shadeHeaderViewModel
                             )
-                            Spacer(Modifier.height(QuickSettingsShade.Dimensions.ShortPadding))
+                            Spacer(Modifier.height { QuickSettingsShade.Dimensions.ShortPadding.roundToPx() })
                             StyledPanelEditButton(atTop = true)
                         }
                         if (headerStyle != null) PanelStyleHeader(headerStyle, title = true)
@@ -1339,7 +1343,7 @@ constructor(
                                 viewModel = containerViewModel.shadeHeaderViewModel,
                                 modifier = Modifier.padding(horizontal = qsHorizontalMargin()),
                             )
-                            Spacer(Modifier.height(QuickSettingsShade.Dimensions.ShortPadding))
+                            Spacer(Modifier.height { QuickSettingsShade.Dimensions.ShortPadding.roundToPx() })
                         }
                         val BrightnessSlider: @Composable () -> Unit = {
                             Element(Elements.BrightnessSlider, modifier = modifier) {
@@ -1939,9 +1943,6 @@ private class ExpansionTransition(currentProgress: Float) :
 }
 
 private const val EDIT_MODE_TIME_MILLIS = 500
-
-/** How many bands the panel is drawn in while it bows with a dual shade switch. */
-private const val SwitchArcBands = 48
 
 /**
  * Performs different touch handling based on the state of the ComposeView:

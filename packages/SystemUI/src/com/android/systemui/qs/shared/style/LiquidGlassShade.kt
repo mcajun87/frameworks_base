@@ -30,6 +30,7 @@ object LiquidGlassShade {
      * Whether the ColorOS QS panel is picked. It only picks the ColorOS card material, and keeps
      * the dual tone shade off.
      */
+    @JvmStatic
     fun colorOsPanel(context: Context): State<Boolean> =
         colorOsPanelState
             ?: synchronized(this) {

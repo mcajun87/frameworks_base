@@ -23,9 +23,7 @@ import android.app.PendingIntent
 import android.app.StatusBarManager
 import android.content.Context
 import android.content.Intent
-import android.content.res.ColorStateList
 import android.content.res.Configuration
-import android.graphics.Color
 import android.graphics.Insets
 import android.graphics.Rect
 import android.os.Bundle
@@ -46,6 +44,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.constraintlayout.motion.widget.MotionLayout
+import androidx.constraintlayout.widget.ConstraintSet
 import androidx.core.view.doOnLayout
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.android.app.animation.Interpolators
@@ -89,9 +88,9 @@ import com.android.systemui.statusbar.policy.ConfigurationController
 import com.android.systemui.statusbar.policy.NextAlarmController
 import com.android.systemui.statusbar.policy.VariableDateView
 import com.android.systemui.statusbar.policy.VariableDateViewController
-import com.android.systemui.util.ViewController
 import com.android.systemui.tuner.TunerService
 import com.android.systemui.tuner.TunerService.Tunable
+import com.android.systemui.util.ViewController
 import dagger.Lazy
 import java.io.PrintWriter
 import javax.inject.Inject
@@ -143,6 +142,9 @@ constructor(
         /** IDs for transitions and constraints for the [MotionLayout]. */
         @VisibleForTesting internal val HEADER_TRANSITION_ID = R.id.header_transition
 
+        /** [HEADER_TRANSITION_ID] for the ColorOS header, which keeps its carrier row in QQS. */
+        internal val COLOROS_HEADER_TRANSITION_ID = R.id.coloros_header_transition
+
         @VisibleForTesting
         internal val LARGE_SCREEN_HEADER_TRANSITION_ID = R.id.large_screen_header_transition
         @VisibleForTesting internal val QQS_HEADER_CONSTRAINT = R.id.qqs_header_constraint
@@ -155,8 +157,6 @@ constructor(
 
         internal val NETWORK_TRAFFIC_ENABLED =
             "system:" + Settings.System.NETWORK_TRAFFIC_ENABLED
-        internal val QS_HEADER_CLOCK_STYLE =
-            "system:" + "qs_header_clock_style"
 
         internal val QS_PANEL_STYLE = "system:" + Settings.System.QS_PANEL_STYLE
 
@@ -247,7 +247,7 @@ constructor(
     var shadeExpandedFraction = -1f
         set(value) {
             if (qsVisible && field != value) {
-                header.alpha = ShadeInterpolation.getContentAlpha(value)
+                header.alpha = ShadeInterpolation.getContentAlpha(value) * dualShadeSideAlpha
                 field = value
                 updateIgnoredSlots()
             }
@@ -309,7 +309,6 @@ constructor(
 
     /** Whether the ColorOS QS panel style is on, which gives the expanded header one row. */
     private var colorOSStyle = false
-    private var qsClockStyle = 0
 
     private val demoModeReceiver =
         object : DemoMode {
@@ -326,6 +325,9 @@ constructor(
     private val chipVisibilityListener: ChipVisibilityListener =
         object : ChipVisibilityListener {
             override fun onChipVisibilityRefreshed(visible: Boolean) {
+                // The ColorOS header keeps the privacy chip in the date row and the status icons
+                // in the carrier row under the clock, so both are shown together.
+                if (colorOSStyle) return
                 // If the privacy chip is visible, we hide the status icons and battery remaining
                 // icon, only in QQS.
                 val update =
@@ -371,7 +373,6 @@ constructor(
                     getFgColor(),
                     getBgColor(),
                 )
-                updateQsHeaderClockDateVisibility()
                 loadConstraints()
                 header.minHeight =
                     resources.getDimensionPixelSize(R.dimen.large_screen_shade_header_min_height)
@@ -383,13 +384,10 @@ constructor(
 
             override fun onThemeChanged() {
                 updateColors()
-                updateQsHeaderClockDateVisibility()
-                updateResources()
             }
 
             override fun onUiModeChanged() {
                 updateColors()
-                updateQsHeaderClockDateVisibility()
             }
         }
 
@@ -397,15 +395,6 @@ constructor(
         NextAlarmController.NextAlarmChangeCallback { nextAlarm ->
             nextAlarmIntent = nextAlarm?.showIntent
         }
-
-    fun updateQsHeaderClockDateVisibility() {
-        if (qsClockStyle != 0) {
-            val color = Color.TRANSPARENT
-            val colorStateList = ColorStateList.valueOf(color)
-            clock.setTextColor(colorStateList)
-            date.setTextColor(colorStateList)
-        }  
-    }
 
     override fun onInit() {
         // The ColorOS status row sits below the fixed height of the header, so the header must
@@ -523,6 +512,7 @@ constructor(
 
         clock.addOnLayoutChangeListener(clockPivotListener)
         clock.setOnClickListener { if (!switchWithChip(false)) launchClockActivity() }
+        date.setOnClickListener { if (!switchWithChip(false)) launchCalendarActivity() }
         colorOSNotificationSettings.setOnClickListener { launchNotificationSettings() }
 
         dumpManager.registerDumpable(this)
@@ -539,13 +529,12 @@ constructor(
 
         iconContainer.setIsUsingQs(true)
 
-        tunerService.addTunable(this, NETWORK_TRAFFIC_ENABLED, QS_PANEL_STYLE, QS_HEADER_CLOCK_STYLE)
-
-        updateQsHeaderClockDateVisibility()
+        tunerService.addTunable(this, NETWORK_TRAFFIC_ENABLED, QS_PANEL_STYLE)
     }
 
     override fun onViewDetached() {
         clock.setOnClickListener(null)
+        date.setOnClickListener(null)
         colorOSNotificationSettings.setOnClickListener(null)
         clock.removeOnLayoutChangeListener(clockPivotListener)
         privacyIconsController.chipVisibilityListener = null
@@ -579,11 +568,6 @@ constructor(
                     updateCarrierGroupPadding()
                     updateIgnoredSlots()
                 }
-            }
-
-            QS_HEADER_CLOCK_STYLE -> {
-                qsClockStyle = TunerService.parseInteger(value, 0)
-                updateQsHeaderClockDateVisibility()
             }
 
             else -> return
@@ -625,6 +609,14 @@ constructor(
             activityStarter.postStartActivityDismissingKeyguard(nextAlarmIntent)
         } else {
             activityStarter.postStartActivityDismissingKeyguard(DEFAULT_CLOCK_INTENT, 0 /*delay */)
+        }
+    }
+
+    private fun launchCalendarActivity() {
+        val intent =
+            Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALENDAR)
+        if (intent.resolveActivity(context.packageManager) != null) {
+            activityStarter.postStartActivityDismissingKeyguard(intent, 0 /* delay */)
         }
     }
 
@@ -702,24 +694,49 @@ constructor(
                 header.paddingEnd,
             )
 
-        if (cutout != null) {
-            val topCutout = cutout.boundingRectTop
-            if (topCutout.isEmpty || hasCornerCutout) {
-                changes += combinedShadeHeadersConstraintManager.emptyCutoutConstraints()
-            } else {
-                changes +=
+        val centerCutoutOffset =
+            cutout
+                ?.boundingRectTop
+                ?.takeUnless { it.isEmpty || hasCornerCutout }
+                ?.let { (view.width - view.paddingLeft - view.paddingRight - it.width()) / 2 }
+        changes +=
+            when {
+                colorOSStyle -> colorOSCutoutConstraints(view.isLayoutRtl, centerCutoutOffset)
+                centerCutoutOffset == null ->
+                    combinedShadeHeadersConstraintManager.emptyCutoutConstraints()
+                else ->
                     combinedShadeHeadersConstraintManager.centerCutoutConstraints(
                         view.isLayoutRtl,
-                        (view.width - view.paddingLeft - view.paddingRight - topCutout.width()) / 2,
+                        centerCutoutOffset,
                     )
             }
-        } else {
-            changes += combinedShadeHeadersConstraintManager.emptyCutoutConstraints()
-        }
 
         view.setPadding(view.paddingLeft, sbInsets.top, view.paddingRight, view.paddingBottom)
         view.updateAllConstraints(changes)
         updateBatteryMode()
+    }
+
+    /**
+     * Cutout changes for the ColorOS header. AOSP's ones lay out a single top row, tying the status
+     * icons to the end of the date, which pulled the icons of the ColorOS carrier row towards the
+     * middle and squeezed the date away. The ColorOS header lays out its own rows, so only keep
+     * the date in the top row clear of a center cutout.
+     */
+    private fun colorOSCutoutConstraints(rtl: Boolean, offsetFromEdge: Int?): ConstraintsChanges {
+        if (offsetFromEdge == null) return ConstraintsChanges()
+        val centerStart = if (!rtl) R.id.center_left else R.id.center_right
+        val centerEnd = if (!rtl) R.id.center_right else R.id.center_left
+        val center =
+            combinedShadeHeadersConstraintManager.centerCutoutConstraints(rtl, offsetFromEdge)
+        return ConstraintsChanges(
+            qqsConstraintsChanges = {
+                setGuidelineBegin(centerStart, offsetFromEdge)
+                setGuidelineEnd(centerEnd, offsetFromEdge)
+                connect(R.id.date, ConstraintSet.END, centerStart, ConstraintSet.START)
+                constrainedWidth(R.id.date, true)
+            },
+            qsConstraintsChanges = center.qsConstraintsChanges,
+        )
     }
 
     /**
@@ -730,16 +747,33 @@ constructor(
         val wasShown = dualShadeChips.shown
         dualShadeChips.update(shown, progress)
         if (shown == wasShown) return
-        // The date and the status icons have no tap of their own in the slim header, so they
-        // take the chip's tap while the chips are shown. The clock and the battery keep theirs on
-        // the chip of the side that is shown, see switchWithChip.
-        date.setOnClickListener(if (shown) View.OnClickListener { switchWithChip(false) } else null)
-        date.isClickable = shown
+        // The status icons have no tap of their own in the slim header, so they take the chip's
+        // tap while the chips are shown. The clock, the date and the battery keep theirs on the
+        // chip of the side that is shown, see switchWithChip.
         if (!largeScreenActive) {
             systemIconsHoverContainer.setOnClickListener(
                 if (shown) View.OnClickListener { switchWithChip(true) } else null
             )
             systemIconsHoverContainer.isClickable = shown
+        }
+        updateScrollY()
+    }
+
+    /** How much of the header the side of the dual shade being switched to or from shows. */
+    private var dualShadeSideAlpha = 1f
+
+    /**
+     * Moves the header of the side the ColorOS dual shade shows with that side while it switches,
+     * as each side has its own header on ColorOS: it slides out with the side being left and fades
+     * out by the middle of the switch, where the header of the other side takes its place and
+     * comes in with it. [alpha] 1 and [translationX] 0 keep the header where it is.
+     */
+    fun setDualShadeSideHeader(alpha: Float, translationX: Float) {
+        header.translationX = translationX
+        if (dualShadeSideAlpha == alpha) return
+        dualShadeSideAlpha = alpha
+        if (qsVisible && shadeExpandedFraction >= 0f) {
+            header.alpha = ShadeInterpolation.getContentAlpha(shadeExpandedFraction) * alpha
         }
     }
 
@@ -771,7 +805,9 @@ constructor(
 
     private fun updateScrollY() {
         if (!largeScreenActive) {
-            header.scrollY = qsScrollY
+            // The dual shade chips are the background of the header, which does not scroll, so
+            // the slim row stays where they are while the quick settings scroll under it.
+            header.scrollY = if (dualShadeChips.shown) 0 else qsScrollY
         }
     }
 
@@ -816,7 +852,9 @@ constructor(
             systemIconsHoverContainer.setOnClickListener { shadeCollapseAction?.run() }
         } else {
             logInstantEvent("Small screen constraints set")
-            header.setTransition(HEADER_TRANSITION_ID)
+            header.setTransition(
+                if (colorOSStyle) COLOROS_HEADER_TRANSITION_ID else HEADER_TRANSITION_ID
+            )
             systemIconsHoverContainer.setOnClickListener(null)
             systemIconsHoverContainer.isClickable = false
         }
