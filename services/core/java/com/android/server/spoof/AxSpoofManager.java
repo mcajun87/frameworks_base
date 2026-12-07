@@ -32,6 +32,7 @@ import android.os.HandlerThread;
 import android.os.UserHandle;
 import android.provider.Settings;
 import android.security.pif.PlayIntegritySpoofService;
+import android.security.trickystore.KeyBoxManager;
 import android.security.trickystore.TrickyStoreService;
 import android.util.Base64;
 import android.util.Log;
@@ -44,7 +45,6 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
@@ -99,13 +99,20 @@ public class AxSpoofManager implements IAxSpoofManager {
     private static final String AUTO_TARGET_KEY = "spoof_trickystore_auto_target";
     private static final String LAST_AUTO_FETCH_KEY = "spoof_pif_last_auto_fetch";
     private static final long AUTO_FETCH_COOLDOWN_MS = TimeUnit.DAYS.toMillis(1);
-    private static final long REFETCH_WINDOW_DAYS = 15L;
     private static final Pattern PLAIN_DATE = Pattern.compile("\\d{4}-\\d{2}-\\d{2}");
 
     private static final String KEYBOX_SOURCE_KEY = "spoof_trickystore_keybox_source";
+    private static final String KEYBOX_SOURCE_OFFICIAL = "official";
     private static final String KEYBOX_SOURCE_USER = "user";
+    private static final String LAST_FETCHED_KEY = "spoof_trickystore_last_fetched";
+    private static final String LAST_REVOCATION_CHECK_KEY =
+            "spoof_trickystore_last_revocation_check";
+    private static final String LAST_REVOCATION_STATUS_KEY =
+            "spoof_trickystore_last_revocation_status";
+    private static final String LAST_REVOCATION_REASON_KEY =
+            "spoof_trickystore_last_revocation_reason";
     private static final String OFFICIAL_KEYBOX_URL =
-            "https://git.evolution-x.org/EvoX/keybox/raw/branch/main/keybox.xml";
+            "https://gitea.com/Evolution-X/keybox/raw/branch/main/keybox.xml";
 
     private static final String VENDING_PACKAGE = "com.android.vending";
     private static final String[] GMS_FAMILY = {
@@ -171,6 +178,7 @@ public class AxSpoofManager implements IAxSpoofManager {
     private ContentObserver mObserver;
     private volatile boolean mReady = false;
     private volatile DuckRkpManager mDuckRkp;
+    private KeyboxAlerts mKeyboxAlerts;
 
     public AxSpoofManager() {
         mHandlerThread = new HandlerThread("AxSpoofManager");
@@ -188,6 +196,9 @@ public class AxSpoofManager implements IAxSpoofManager {
         mResolver = mContext.getContentResolver();
 
         mDuckRkp = new DuckRkpManager(mContext, mHandler, this::onDuckRkpChanged);
+        mKeyboxAlerts = new KeyboxAlerts(mContext);
+        TrickyStoreService.getInstance().setRevocationListener((xml, status, reason) ->
+                mHandler.post(() -> onKeyboxRevocationChecked(xml, status, reason)));
         for (String key : WATCHED_KEYS) {
             refreshKey(key);
         }
@@ -203,16 +214,29 @@ public class AxSpoofManager implements IAxSpoofManager {
                     scheduleTensorSpoofExpiry();
                     return;
                 }
+                if (KeyboxAlerts.ENABLED_KEY.equals(last)) {
+                    syncKeyboxAlerts();
+                    return;
+                }
                 if (TRICKYSTORE_ENABLED_KEY.equals(last)) {
                     mTrickyStoreOn = readTrickyStoreOn();
                     mDuckRkp.onSettingsChanged(true);
+                    syncKeyboxAlerts();
                     return;
                 }
-                if (Settings.Secure.SPOOF_TRICKYSTORE_KEYBOX.equals(last)
-                        || Settings.Secure.SPOOF_DUCK_RKP_ENABLED.equals(last)) {
+                final boolean keyboxChanged =
+                        Settings.Secure.SPOOF_TRICKYSTORE_KEYBOX.equals(last)
+                        || Settings.Secure.SPOOF_DUCK_RKP_ENABLED.equals(last);
+                if (keyboxChanged) {
                     mDuckRkp.onSettingsChanged(false);
                 }
                 refreshKey(last);
+                if (keyboxChanged) {
+                    // A new keybox (mirror update or import): drop alerts about the old
+                    // one and check the new one's revocation status on the next pass.
+                    TrickyStoreService.getInstance().resetRevocationCooldown();
+                    syncKeyboxAlerts();
+                }
                 if (Settings.Secure.SPOOF_PIF_CONFIG.equals(last)) {
                     onPifConfigChanged();
                 }
@@ -224,6 +248,8 @@ public class AxSpoofManager implements IAxSpoofManager {
                     Settings.Secure.getUriFor(key), false, mObserver, UserHandle.USER_ALL);
         }
         mResolver.registerContentObserver(Settings.System.getUriFor(TRICKYSTORE_ENABLED_KEY),
+                false, mObserver, UserHandle.USER_SYSTEM);
+        mResolver.registerContentObserver(Settings.Secure.getUriFor(KeyboxAlerts.ENABLED_KEY),
                 false, mObserver, UserHandle.USER_SYSTEM);
         mTrickyStoreOn = readTrickyStoreOn();
         mResolver.registerContentObserver(Settings.Secure.getUriFor(TENSOR_SPOOF_KEY),
@@ -259,6 +285,7 @@ public class AxSpoofManager implements IAxSpoofManager {
         mContext.registerReceiverAsUser(mPackageAddedReceiver, UserHandle.ALL, filter, null, mHandler);
 
         if (mActivated) scheduleFirstRefresh();
+        syncKeyboxAlerts();
 
         // Re-arm a timed Tensor session that survived a reboot or a system_server restart.
         scheduleTensorSpoofExpiry();
@@ -528,6 +555,34 @@ public class AxSpoofManager implements IAxSpoofManager {
         } catch (Exception e) {
             Log.e(TAG, "Fingerprint refresh failed", e);
         }
+        syncKeyboxAlerts();
+    }
+
+    /**
+     * The keybox the alerts are about: the stored one, as XML. Null when there is
+     * none or it isn't the one in use (TrickyStore off, Duck RKP generates its own).
+     */
+    private String alertKeyboxXml() {
+        if (!mActivated || !mTrickyStoreOn || isDuckRkpEnabled()) return null;
+        String stored = getCached(Settings.Secure.SPOOF_TRICKYSTORE_KEYBOX);
+        return stored == null || stored.trim().isEmpty()
+                ? null : TrickyStoreService.decodeKeybox(stored);
+    }
+
+    /** Imported by the user, as opposed to the official mirror's (the default). */
+    private boolean isUserKeybox() {
+        return KEYBOX_SOURCE_USER.equals(Settings.Secure.getStringForUser(
+                mResolver, KEYBOX_SOURCE_KEY, UserHandle.USER_SYSTEM));
+    }
+
+    private void syncKeyboxAlerts() {
+        if (mKeyboxAlerts == null || mResolver == null) return;
+        mKeyboxAlerts.sync(alertKeyboxXml(), isUserKeybox());
+    }
+
+    private void onKeyboxRevocationChecked(String xml, String status, String reason) {
+        if (mKeyboxAlerts == null || mResolver == null) return;
+        mKeyboxAlerts.onRevocationChecked(xml, alertKeyboxXml(), isUserKeybox(), status, reason);
     }
 
     /**
@@ -563,24 +618,13 @@ public class AxSpoofManager implements IAxSpoofManager {
         String content = getCached(Settings.Secure.SPOOF_PIF_CONFIG);
         JSONObject existing = (content != null && !content.isEmpty())
                 ? new JSONObject(content) : new JSONObject();
-        if (existing.optBoolean("manually_imported", false)) return;
+        // Manual configs never, Canary near its expiry, Beta on every cooldown.
+        if (!PixelDeviceRepository.isRefreshDue(existing)) return;
 
-        String canaryMonth = existing.optString("_canary_month", "");
-        String releaseDate = existing.has("_canary_release_date")
-                ? existing.optString("_canary_release_date") : null;
-        Long daysLeft = canaryMonth.isEmpty() ? null
-                : PixelDeviceRepository.getDaysUntilExpiry(canaryMonth, releaseDate);
-        if (daysLeft != null && daysLeft > REFETCH_WINDOW_DAYS) return;
-
-        PixelDeviceRepository.PixelProfile matched = runBounded(mFingerprintExecutor, () -> {
-            List<PixelDeviceRepository.PixelProfile> profiles =
-                    PixelDeviceRepository.getProfiles(mContext, true);
-            String defaultCodename = PixelDeviceRepository.getDefaultPifCodename(profiles);
-            return PixelDeviceRepository.getProfileByCodename(mContext, defaultCodename, false);
-        });
-        if (matched == null || !PixelDeviceRepository.isValidFingerprint(matched.fingerprint)) {
-            return;
-        }
+        // Stays on the channel the config was fetched from (_channel).
+        PixelDeviceRepository.PixelProfile matched = runBounded(mFingerprintExecutor,
+                () -> PixelDeviceRepository.findRefreshProfile(mContext, existing));
+        if (matched == null) return;
         if (matched.fingerprint.equals(existing.optString("FINGERPRINT", ""))) {
             // Nothing new. Without this, a fingerprint within the refetch window
             // (or with no canary metadata) was rewritten and GMS restarted every
@@ -596,8 +640,7 @@ public class AxSpoofManager implements IAxSpoofManager {
         // to weak defaults for any it doesn't find. Drop what is derived from, or
         // describes, the old fingerprint so it can't disagree with the new one.
         JSONObject toSave = new JSONObject(existing.toString());
-        for (String stale : new String[] {"ID", "INCREMENTAL", "TYPE", "TAGS", "RELEASE",
-                "_canary_month", "_canary_release_date"}) {
+        for (String stale : new String[] {"ID", "INCREMENTAL", "TYPE", "TAGS", "RELEASE"}) {
             toSave.remove(stale);
         }
         toSave.put("MANUFACTURER", capitalize(matched.brand));
@@ -612,18 +655,10 @@ public class AxSpoofManager implements IAxSpoofManager {
         toSave.put("DEVICE_INITIAL_SDK_INT",
                 PixelDeviceRepository.getInitialSdkInt(matched.device));
         toSave.put("manually_imported", false);
-        // Same canary metadata Evolver writes, so the refetch window above can
-        // work out how long this fingerprint has left instead of always seeing
-        // "unknown" and refetching daily.
-        if (matched.isCanary) {
-            String newCanaryMonth = matched.securityPatch != null
-                    && matched.securityPatch.length() >= 7
-                    ? matched.securityPatch.substring(0, 7) : null;
-            if (newCanaryMonth != null) toSave.put("_canary_month", newCanaryMonth);
-            if (matched.releaseDate != null) {
-                toSave.put("_canary_release_date", matched.releaseDate);
-            }
-        }
+        // Same channel, version and canary expiry metadata Evolver writes, so the
+        // next refresh stays on this channel and the refetch window can work out
+        // how long a canary print has left.
+        PixelDeviceRepository.putProfileMetadata(toSave, matched);
 
         Settings.Secure.putStringForUser(
                 mResolver, Settings.Secure.SPOOF_PIF_CONFIG, toSave.toString(2),
@@ -640,10 +675,8 @@ public class AxSpoofManager implements IAxSpoofManager {
 
     /**
      * Fetches the official keybox mirror and writes it to Settings.Secure if
-     * different from what's cached. Deliberately does none of its own cert
-     * parsing or revocation checking — TrickyStoreService.refreshKeyBox()
-     * already re-validates and re-checks revocation on every read of
-     * SPOOF_TRICKYSTORE_KEYBOX, so this only needs to fetch and dedupe.
+     * different from what's cached and structurally valid. Revocation checking
+     * is handled separately by TrickyStoreService and Evolver.
      */
     private void refreshKeyboxIfStale() throws Exception {
         if (mResolver == null) return;
@@ -684,9 +717,28 @@ public class AxSpoofManager implements IAxSpoofManager {
             return; // unchanged
         }
 
+        String problem = KeyBoxManager.validate(xml);
+        if (problem != null) {
+            Log.w(TAG, "Official keybox failed validation (" + problem
+                    + "), keeping the current one");
+            return;
+        }
+
         String encoded = Base64.encodeToString(xml.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
         Settings.Secure.putStringForUser(
                 mResolver, Settings.Secure.SPOOF_TRICKYSTORE_KEYBOX, encoded, UserHandle.USER_SYSTEM);
+        Settings.Secure.putStringForUser(
+                mResolver, KEYBOX_SOURCE_KEY, KEYBOX_SOURCE_OFFICIAL, UserHandle.USER_SYSTEM);
+        Settings.Secure.putLongForUser(
+                mResolver, LAST_FETCHED_KEY, System.currentTimeMillis(), UserHandle.USER_SYSTEM);
+        // Clear cached revocation metadata for the previous keybox so Settings
+        // re-checks the replacement instead of displaying stale status.
+        Settings.Secure.putLongForUser(
+                mResolver, LAST_REVOCATION_CHECK_KEY, 0L, UserHandle.USER_SYSTEM);
+        Settings.Secure.putStringForUser(
+                mResolver, LAST_REVOCATION_STATUS_KEY, "", UserHandle.USER_SYSTEM);
+        Settings.Secure.putStringForUser(
+                mResolver, LAST_REVOCATION_REASON_KEY, "", UserHandle.USER_SYSTEM);
 
         killGmsFamily();
         Log.i(TAG, "Auto-refreshed official keybox");
