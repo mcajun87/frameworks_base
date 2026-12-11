@@ -19,6 +19,7 @@ import android.os.Looper
 import android.os.SystemProperties
 import android.os.UserHandle
 import android.provider.Settings
+import android.view.ViewTreeObserver
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VectorConverter
@@ -33,7 +34,9 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.drawWithCache
@@ -54,6 +57,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
@@ -76,6 +80,7 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 object LiquidGlass {
@@ -794,7 +799,14 @@ private suspend fun androidx.compose.ui.input.pointer.PointerInputScope.trackGla
                         it.pressed && !it.previousPressed
                     } ?: continue
                 if (!accept(down.position)) continue
-                launch { lift.animateTo(1f, PressSpring) }
+                // As the platform delays press feedback in scrolling content: a swipe that pulls
+                // the shade or scrolls must not lift and then wobble the tile it started on.
+                var lifted = false
+                val liftJob = launch {
+                    delay(android.view.ViewConfiguration.getTapTimeout().toLong())
+                    lifted = true
+                    lift.animateTo(1f, PressSpring)
+                }
                 var dragged = false
                 while (true) {
                     val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -813,8 +825,18 @@ private suspend fun androidx.compose.ui.input.pointer.PointerInputScope.trackGla
                         else reach * (1f - 1f / (1f + dist / (reach * 3f))) / dist
                     launch { lean.snapTo(Offset(d.x * pull, d.y * pull)) }
                 }
-                launch { lift.animateTo(0f, releaseSpring()) }
-                launch { lean.animateTo(Offset.Zero, releaseSpring()) }
+                liftJob.cancel()
+                if (dragged) {
+                    launch { lift.animateTo(0f, DragReleaseSpring) }
+                    launch { lean.animateTo(Offset.Zero, spring(dampingRatio = 1f)) }
+                } else {
+                    launch {
+                        // A quick tap still gets its press before the release.
+                        if (!lifted) lift.animateTo(1f, PressSpring)
+                        lift.animateTo(0f, releaseSpring())
+                    }
+                    launch { lean.animateTo(Offset.Zero, releaseSpring()) }
+                }
                 while (dragged) {
                     val event = awaitPointerEvent(PointerEventPass.Initial)
                     val change = event.changes.firstOrNull { it.id == down.id } ?: break
@@ -837,6 +859,7 @@ private fun Modifier.glassPressEffect(press: GlassPress): Modifier = graphicsLay
 }
 
 private val PressSpring = spring<Float>(dampingRatio = 0.62f, stiffness = 520f)
+private val DragReleaseSpring = spring<Float>(dampingRatio = 1f, stiffness = Spring.StiffnessMedium)
 private fun <T> releaseSpring() = spring<T>(dampingRatio = 0.38f, stiffness = Spring.StiffnessMediumLow)
 
 @Composable
@@ -883,10 +906,10 @@ fun Modifier.glassBlurRegion(shape: Shape, material: Int = 0): Modifier {
     SideEffect { if (radius <= 0) drawable[0]?.setVisible(false, false) }
     DisposableEffect(view) { onDispose { drawable[0]?.setVisible(false, false) } }
     if (radius <= 0) return this
-    val visible = remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
-    val originY = remember { mutableStateOf(0f) }
+    val visible = remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
     val fade = LocalGlassBlurAlpha.current
     val clipBottom = LocalGlassClipBottom.current
+    val placed = remember { arrayOfNulls<LayoutCoordinates>(1) }
     // The COS lockscreen draws its art in this window, over anything the compositor blurs behind
     // it, so glass in front of that art is drawn here instead.
     val overArt = GlassBackdrop.drawing.value
@@ -900,32 +923,66 @@ fun Modifier.glassBlurRegion(shape: Shape, material: Int = 0): Modifier {
                 else blur.setAlpha((alpha * 255).toInt())
             }
     }
+    fun visibleBounds(): androidx.compose.ui.geometry.Rect {
+        val coordinates = placed[0]
+        if (coordinates == null || !coordinates.isAttached) {
+            return androidx.compose.ui.geometry.Rect.Zero
+        }
+        val clipped = coordinates.boundsInWindow()
+        if (clipped.isEmpty) return androidx.compose.ui.geometry.Rect.Zero
+        val size = coordinates.size.toSize()
+        val origin = coordinates.positionInWindow()
+        val windowWidth = view.rootView.width.toFloat()
+        val windowHeight = view.rootView.height.toFloat()
+        val left = if (clipped.left <= 0.5f) minOf(clipped.left, origin.x) else clipped.left
+        val top = if (clipped.top <= 0.5f) minOf(clipped.top, origin.y) else clipped.top
+        val right =
+            if (clipped.right >= windowWidth - 0.5f) {
+                maxOf(clipped.right, origin.x + size.width)
+            } else {
+                clipped.right
+            }
+        val bottom =
+            if (clipped.bottom >= windowHeight - 0.5f) {
+                maxOf(clipped.bottom, origin.y + size.height)
+            } else {
+                clipped.bottom
+            }
+        val topLeft = coordinates.windowToLocal(Offset(left, top))
+        val bottomRight = coordinates.windowToLocal(Offset(right, minOf(bottom, clipBottom())))
+        val shown =
+            androidx.compose.ui.geometry.Rect(topLeft, bottomRight)
+                .intersect(androidx.compose.ui.geometry.Rect(Offset.Zero, size))
+        if (shown.isEmpty) return androidx.compose.ui.geometry.Rect.Zero
+        // Snap in physical pixels, including when an ancestor scales the tile.
+        val pixel = coordinates.windowToLocal(origin + Offset(1f, 1f))
+        return shown.copy(
+            left = if (shown.left <= pixel.x) 0f else shown.left,
+            top = if (shown.top <= pixel.y) 0f else shown.top,
+            right = if (size.width - shown.right <= pixel.x) size.width else shown.right,
+            bottom = if (size.height - shown.bottom <= pixel.y) size.height else shown.bottom,
+        )
+    }
+    val currentBounds by rememberUpdatedState(::visibleBounds)
+    DisposableEffect(view) {
+        val observer = view.viewTreeObserver
+        val listener = ViewTreeObserver.OnPreDrawListener {
+            val next = currentBounds()
+            if (visible.value != next) {
+                // Apply before recording this frame, even if Compose would replay a cached layer.
+                Snapshot.withMutableSnapshot { visible.value = next }
+            }
+            true
+        }
+        observer.addOnPreDrawListener(listener)
+        onDispose {
+            if (observer.isAlive) observer.removeOnPreDrawListener(listener)
+            else view.viewTreeObserver.removeOnPreDrawListener(listener)
+        }
+    }
     return onGloballyPositioned { coordinates ->
-            val clipped = coordinates.boundsInWindow()
-            val origin = coordinates.positionInWindow()
-            originY.value = origin.y
-            val windowWidth = view.rootView.width.toFloat()
-            val windowHeight = view.rootView.height.toFloat()
-            val left =
-                if (clipped.left <= 0.5f) minOf(clipped.left, origin.x) else clipped.left
-            val top = if (clipped.top <= 0.5f) minOf(clipped.top, origin.y) else clipped.top
-            val right =
-                if (clipped.right >= windowWidth - 0.5f) {
-                    maxOf(clipped.right, origin.x + coordinates.size.width)
-                } else {
-                    clipped.right
-                }
-            val bottom =
-                if (clipped.bottom >= windowHeight - 0.5f) {
-                    maxOf(clipped.bottom, origin.y + coordinates.size.height)
-                } else {
-                    clipped.bottom
-                }
-            val topLeft = coordinates.windowToLocal(Offset(left, top))
-            val bottomRight = coordinates.windowToLocal(Offset(right, bottom))
-            visible.value =
-                androidx.compose.ui.geometry.Rect(topLeft, bottomRight)
-                    .intersect(androidx.compose.ui.geometry.Rect(Offset.Zero, coordinates.size.toSize()))
+            placed[0] = coordinates
+            visible.value = currentBounds()
         }
         .drawWithCache {
             // The outline depends on geometry, density and layout direction, not shade alpha.
@@ -935,8 +992,9 @@ fun Modifier.glassBlurRegion(shape: Shape, material: Int = 0): Modifier {
                     else -> 0f
                 }
             onDrawBehind {
-                val full = visible.value ?: androidx.compose.ui.geometry.Rect(Offset.Zero, size)
-                val shown = full.copy(bottom = minOf(full.bottom, clipBottom() - originY.value))
+                // Observe pre-draw invalidation and read animated clip limits in the draw phase.
+                visible.value
+                val shown = currentBounds()
                 val alpha = fade().coerceIn(0f, 1f)
                 if (!allowed() || alpha < 0.01f || shown.width < 1f || shown.height < 1f) {
                     drawable[0]?.setVisible(false, false)

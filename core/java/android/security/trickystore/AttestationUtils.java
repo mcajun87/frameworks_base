@@ -53,6 +53,7 @@ public final class AttestationUtils {
     private static volatile boolean sBootKeyFallback;
     private static volatile boolean sBootHashFallback;
     private static volatile int sKeyMintAidlVersion;
+    private static volatile boolean sBootHashExtractionInProgress = false;
 
     private AttestationUtils() {}
 
@@ -219,6 +220,11 @@ public final class AttestationUtils {
     public static byte[] getBootHash() {
         byte[] hash = sBootHash;
         if (!isNullOrZeroBootHash(hash)) return hash;
+        if (sBootHashExtractionInProgress) {
+            byte[] fallback = deriveBootHashFromKeybox();
+            if (fallback != null) return fallback;
+            return generateRandomBytes(32);
+        }
         synchronized (AttestationUtils.class) {
             hash = sBootHash;
             if (isNullOrZeroBootHash(hash)) {
@@ -305,6 +311,10 @@ public final class AttestationUtils {
     }
 
     private static byte[] extractBootHashFromTee() {
+        if (sBootHashExtractionInProgress) {
+            return null;
+        }
+        sBootHashExtractionInProgress = true;
         final String alias = "trickystore_attestation_key";
         KeyStore ks = null;
         try {
@@ -403,6 +413,7 @@ public final class AttestationUtils {
                     Log.w(TAG, "Failed to remove temporary TEE probe key", e);
                 }
             }
+            sBootHashExtractionInProgress = false;
         }
     }
 
@@ -421,6 +432,12 @@ public final class AttestationUtils {
     }
 
     public static int getOsVersion() {
+        // Track the (spoofed) platform release so the attested OS version matches the
+        // build the device reports. Prefer the PIF-spoofed field: the post-processor
+        // builds this leaf in system_server, where Build.VERSION is unspoofed.
+        Integer fromRelease = osVersionFromRelease(
+                spoofedBuildField("RELEASE", Build.VERSION.RELEASE));
+        if (fromRelease != null) return fromRelease;
         switch (Build.VERSION.SDK_INT) {
             case Build.VERSION_CODES.Q: return 100000;
             case Build.VERSION_CODES.R: return 110000;
@@ -433,29 +450,38 @@ public final class AttestationUtils {
         }
     }
 
+    private static Integer osVersionFromRelease(String release) {
+        if (release == null) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^(\\d{1,2})(?:\\.(\\d{1,2}))?").matcher(release.trim());
+        if (!m.find()) return null;
+        int major = Integer.parseInt(m.group(1));
+        int minor = m.group(2) != null ? Integer.parseInt(m.group(2)) : 0;
+        return major < 1 || major > 99 ? null : major * 10000 + minor * 100;
+    }
+
+    private static String spoofedBuildField(String key, String fallback) {
+        try {
+            String spoofed = android.security.pif.PlayIntegritySpoofService
+                    .getInstance().getSpoofedBuildField(key);
+            if (spoofed != null && !spoofed.isEmpty()) return spoofed;
+        } catch (Throwable ignored) {
+        }
+        return fallback;
+    }
+
     public static int getAttestVersion() {
-        final int sdkVersion = getSdkAttestVersion();
+        // Keybox leaves are KeyMint-shaped; report a modern version, but cap at
+        // KeyMint 3.0 since a v400+ leaf must carry a build-matching module hash
+        // that a spoofed device cannot reproduce.
         final int halVersion = getKeyMintAidlVersion();
-        if (halVersion > 0 && sdkVersion >= 100) {
-            return Math.min(sdkVersion, halVersion * 100);
-        }
-        // Launch API level does not imply KeyMint: some Android 12 devices
-        // still expose a legacy Keymaster 4.x HAL.
-        if (halVersion <= 0 && findVintfKeymasterVersion() > 0) {
-            return 4;
-        }
-        final int firstApiLevel = SystemProperties.getInt("ro.product.first_api_level", -1);
-        if (firstApiLevel > 0) {
-            return apiLevelToAttestVersion(firstApiLevel);
-        }
-        return sdkVersion;
+        int version = halVersion > 0 ? halVersion * 100 : getSdkAttestVersion();
+        return Math.max(100, Math.min(version, 300));
     }
 
     public static int getKeymasterVersion() {
         int attestVersion = getAttestVersion();
-        if (attestVersion != 4) return attestVersion;
-        final int legacyVersion = findVintfKeymasterVersion();
-        return legacyVersion > 0 ? legacyVersion : 41;
+        return attestVersion == 4 ? 41 : attestVersion;
     }
 
     private static int getSdkAttestVersion() {
@@ -502,16 +528,9 @@ public final class AttestationUtils {
                 return detected;
             }
             sKeyMintAidlVersion = -1;
-            Log.w(TAG, "KeyMint HAL version unavailable; checking legacy Keymaster or SDK fallback");
+            Log.w(TAG, "KeyMint HAL version unavailable; using Android SDK fallback");
             return -1;
         }
-    }
-
-    private static int findVintfKeymasterVersion() {
-        // VintfObject is a CTS API: its JNI calls UiAutomation to run "vintf dm".
-        // There is no instrumentation in system_server, so read device manifests
-        // directly, as we already do for declared KeyMint versions.
-        return findDeclaredHalVersion(true);
     }
 
     private static int findVintfKeyMintVersion() {
@@ -552,93 +571,30 @@ public final class AttestationUtils {
     }
 
     private static int findDeclaredKeyMintVersion() {
-        return findDeclaredHalVersion(false);
-    }
-
-    private static int findDeclaredHalVersion(boolean legacyKeymaster) {
         final String[] dirs = {
                 "/vendor/etc/vintf", "/odm/etc/vintf",
                 "/system/etc/vintf", "/system_ext/etc/vintf"
         };
         int version = -1;
         for (String dir : dirs) {
-            version = mergeHalVersion(version,
-                    readHalVersionFromManifest(new File(dir, "manifest.xml"), legacyKeymaster),
-                    legacyKeymaster);
+            version = minKnownVersion(version,
+                    readKeyMintVersionFromManifest(new File(dir, "manifest.xml")));
 
             String sku = SystemProperties.get("ro.boot.product.hardware.sku", "");
             if (!sku.isEmpty() && sku.matches("[A-Za-z0-9_.-]+")) {
-                version = mergeHalVersion(version, readHalVersionFromManifest(
-                        new File(dir, "manifest_" + sku + ".xml"), legacyKeymaster), legacyKeymaster);
+                version = minKnownVersion(version, readKeyMintVersionFromManifest(
+                        new File(dir, "manifest_" + sku + ".xml")));
             }
             File[] fragments = new File(dir, "manifest").listFiles();
             if (fragments == null) continue;
             for (File fragment : fragments) {
                 if (fragment.isFile() && fragment.getName().endsWith(".xml")) {
-                    version = mergeHalVersion(version,
-                            readHalVersionFromManifest(fragment, legacyKeymaster), legacyKeymaster);
+                    version = minKnownVersion(version,
+                            readKeyMintVersionFromManifest(fragment));
                 }
             }
         }
         return version;
-    }
-
-    private static int mergeHalVersion(int a, int b, boolean legacyKeymaster) {
-        return legacyKeymaster ? Math.max(a, b) : minKnownVersion(a, b);
-    }
-
-    private static int readHalVersionFromManifest(File file, boolean legacyKeymaster) {
-        return legacyKeymaster ? readKeymasterVersionFromManifest(file)
-                : readKeyMintVersionFromManifest(file);
-    }
-
-    private static int readKeymasterVersionFromManifest(File file) {
-        if (!file.isFile()) return -1;
-        int found = -1;
-        try (FileInputStream stream = new FileInputStream(file)) {
-            XmlPullParser parser = Xml.newPullParser();
-            parser.setInput(stream, "UTF-8");
-            int halDepth = -1;
-            boolean hidl = false;
-            String halName = null;
-            int version = -1;
-            for (int event = parser.getEventType(); event != XmlPullParser.END_DOCUMENT;
-                    event = parser.next()) {
-                if (event == XmlPullParser.START_TAG) {
-                    String tag = parser.getName();
-                    if ("hal".equals(tag) && halDepth < 0) {
-                        halDepth = parser.getDepth();
-                        String format = parser.getAttributeValue(null, "format");
-                        hidl = format == null || "hidl".equals(format);
-                        halName = null;
-                        version = -1;
-                    } else if (hidl && parser.getDepth() == halDepth + 1) {
-                        if ("name".equals(tag)) {
-                            halName = parser.nextText().trim();
-                        } else if ("version".equals(tag) || "fqname".equals(tag)) {
-                            String value = parser.nextText().trim();
-                            // HIDL versions use 4.1; fqnames use @4.1::IKeymasterDevice/default.
-                            if (value.startsWith("@")) value = value.substring(1);
-                            if (value.equals("4.1") || value.startsWith("4.1::")) {
-                                version = 41;
-                            } else if ((value.equals("4.0") || value.startsWith("4.0::"))
-                                    && version < 0) {
-                                version = 4;
-                            }
-                        }
-                    }
-                } else if (event == XmlPullParser.END_TAG && "hal".equals(parser.getName())
-                        && parser.getDepth() == halDepth) {
-                    if (hidl && "android.hardware.keymaster".equals(halName)) {
-                        found = Math.max(found, version);
-                    }
-                    halDepth = -1;
-                }
-            }
-        } catch (Exception e) {
-            Log.d(TAG, "Unable to parse VINTF manifest " + file.getPath(), e);
-        }
-        return found;
     }
 
     private static int minKnownVersion(int a, int b) {
@@ -829,6 +785,15 @@ public final class AttestationUtils {
     }
 
     private static int getFallbackPatchLevel(boolean isLong) {
+        // Match the (spoofed) build security patch so the attested level agrees with the
+        // OS the device reports; the current month is only a last resort. Prefer the PIF
+        // field: the post-processor runs in system_server where props are unspoofed.
+        String patch = spoofedBuildField("SECURITY_PATCH",
+                SystemProperties.get("ro.build.version.security_patch", ""));
+        if (patch != null && !patch.isEmpty()) {
+            Integer parsed = parsePatchLevel(patch, isLong);
+            if (parsed != null) return parsed;
+        }
         java.time.YearMonth now = java.time.YearMonth.now(java.time.ZoneOffset.UTC);
         int year = now.getYear();
         int month = now.getMonthValue();

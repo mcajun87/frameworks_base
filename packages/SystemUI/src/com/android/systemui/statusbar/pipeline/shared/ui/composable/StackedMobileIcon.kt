@@ -50,12 +50,14 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import com.android.systemui.common.ui.compose.load
 import com.android.systemui.cos.CosFeature
 import com.android.systemui.cos.rememberCosFeature
 import com.android.compose.ui.graphics.painter.rememberDrawablePainter
+import com.android.systemui.Flags
 import com.android.systemui.res.R
 import com.android.systemui.statusbar.pipeline.mobile.ui.model.DualSim
 import com.android.systemui.statusbar.pipeline.mobile.ui.viewmodel.StackedMobileIconViewModel
@@ -74,6 +76,7 @@ import com.android.systemui.statusbar.pipeline.shared.ui.composable.StackedMobil
 import com.android.systemui.statusbar.pipeline.shared.ui.composable.StackedMobileIconDimensions.ExclamationHeightSp
 import com.android.systemui.statusbar.pipeline.shared.ui.composable.StackedMobileIconDimensions.ExclamationHorizontalOffset
 import com.android.systemui.statusbar.pipeline.shared.ui.composable.StackedMobileIconDimensions.ExclamationVerticalSpacing
+import com.android.systemui.statusbar.pipeline.shared.ui.composable.StackedMobileIconDimensions.HdCallingBadgePaddingSp
 import com.android.systemui.statusbar.pipeline.shared.ui.composable.StackedMobileIconDimensions.HorizontalPaddingFiveBarsSp
 import com.android.systemui.statusbar.pipeline.shared.ui.composable.StackedMobileIconDimensions.HorizontalPaddingFourBarsSp
 import com.android.systemui.statusbar.pipeline.shared.ui.composable.StackedMobileIconDimensions.IconHeightSp
@@ -103,7 +106,14 @@ fun StackedMobileIcon(viewModel: StackedMobileIconViewModel, modifier: Modifier 
     val dualSim = viewModel.dualSim ?: return
 
     val contentColor = LocalContentColor.current
-    val padding = with(LocalDensity.current) { IconPaddingSp.toDp() }
+    // The refreshed status bar container supplies the spacing between icon groups, just like it
+    // does for the non-stacked legacy mobile views, so the row itself needs no outer padding.
+    val padding =
+        if (Flags.statusIconsInComposeRefresh()) {
+            0.dp
+        } else {
+            with(LocalDensity.current) { IconPaddingSp.toDp() }
+        }
     val horizontalArrangement = with(LocalDensity.current) { spacedBy(IconSpacingSp.toDp()) }
 
     Row(
@@ -111,6 +121,18 @@ fun StackedMobileIcon(viewModel: StackedMobileIconViewModel, modifier: Modifier 
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier.padding(horizontal = padding),
     ) {
+        viewModel.hdCallingBadge?.let {
+            val height = with(LocalDensity.current) { IconHeightSp.toDp() }
+            val paddingEnd = with(LocalDensity.current) { HdCallingBadgePaddingSp.toDp() }
+            Image(
+                painter = painterResource(it.resId),
+                contentDescription = it.contentDescription?.load(),
+                modifier = Modifier.padding(end = paddingEnd).height(height),
+                colorFilter = ColorFilter.tint(contentColor, BlendMode.SrcIn),
+                contentScale = ContentScale.FillHeight,
+            )
+        }
+
         if (rememberCosFeature(CosFeature.MobileIcons)) {
             CosNetworkTypeLabel(
                 networkTypeIcon = viewModel.networkTypeIcon,
@@ -434,6 +456,7 @@ private object StackedMobileIconDimensions {
     val BarsLevelIncrementSp = 1.sp
     val SecondaryBarHeightSp = 3.sp
     val RatIndicatorPaddingSp = 4.sp // 6.sp total between RAT and bars
+    val HdCallingBadgePaddingSp = 4.sp // 6.sp total after the HD calling badge
     val RoamingIconHeightSp = 10.sp
     val RoamingIconPaddingTopSp = 1.sp
 
